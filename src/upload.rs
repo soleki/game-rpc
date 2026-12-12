@@ -84,10 +84,142 @@ pub fn upload_image_to_catbox(png: &[u8], filename: &str) -> Option<String> {
     }
 }
 
+/// Sanitize a stem into a portal asset key: lowercase alphanumerics,
+/// hyphens/underscores, extension stripped, max 64 chars.
+pub fn sanitize_asset_key(stem: &str) -> String {
+    let lower = stem.trim().to_lowercase();
+    let base = [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".exe", ".ico",
+    ]
+    .iter()
+    .fold(lower.as_str(), |acc, ext| acc.strip_suffix(ext).unwrap_or(acc));
+    let mut s: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while s.starts_with('-') || s.ends_with('-') {
+        s = s.trim_matches('-').to_string();
+    }
+    s = s.chars().take(64).collect();
+    while s.ends_with('-') {
+        s.pop();
+    }
+    if s.is_empty() {
+        "game-icon".to_string()
+    } else {
+        s
+    }
+}
+
+fn content_type_for(filename: &str) -> &'static str {
+    let f = filename.to_lowercase();
+    if f.ends_with(".jpg") || f.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if f.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+/// Upload an image as a Rich Presence asset on the user's OWN portal
+/// application, using the app's bot token. Three steps (initiate ->
+/// PUT to storage -> register), mirroring the flow the Developer
+/// Portal itself uses. Returns the registered asset name on success.
+/// Portal assets render everywhere, including voice tiles, unlike
+/// external mp:external URLs.
+pub fn portal_upload_asset(
+    app_id: &str,
+    bot_token: &str,
+    png: &[u8],
+    filename: &str,
+    asset_key: &str,
+) -> Option<String> {
+    let app_id = app_id.trim();
+    let bot_token = bot_token.trim();
+    if app_id.is_empty() || bot_token.is_empty() || png.is_empty() {
+        return None;
+    }
+    let filename = sanitize_filename(filename);
+    let asset_key = sanitize_asset_key(asset_key);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .build();
+    let auth = format!("Bot {bot_token}");
+
+    // 1) Initiate upload.
+    let init_body = serde_json::json!({
+        "filename": filename,
+        "file_size": png.len(),
+    })
+    .to_string();
+    let init_resp = agent
+        .post(&format!(
+            "https://discord.com/api/v10/applications/{app_id}/assets/upload"
+        ))
+        .set("Authorization", &auth)
+        .set("Content-Type", "application/json")
+        .send_bytes(init_body.as_bytes())
+        .ok()?;
+    let init_text = init_resp.into_string().ok()?;
+    let init: serde_json::Value = serde_json::from_str(&init_text).ok()?;
+    let upload_url = init.get("upload_url")?.as_str()?;
+    let upload_filename = init.get("upload_filename")?.as_str()?;
+
+    // 2) PUT the file bytes to the returned storage URL.
+    agent
+        .put(upload_url)
+        .set("Content-Type", content_type_for(&filename))
+        .set("Content-Length", &png.len().to_string())
+        .send_bytes(png)
+        .ok()?;
+
+    // 3) Register the asset under our key (public).
+    let reg_body = serde_json::json!({
+        "key": asset_key,
+        "upload_filename": upload_filename,
+        "visibility": "public",
+    })
+    .to_string();
+    let reg_resp = agent
+        .post(&format!(
+            "https://discord.com/api/v10/applications/{app_id}/assets"
+        ))
+        .set("Authorization", &auth)
+        .set("Content-Type", "application/json")
+        .send_bytes(reg_body.as_bytes())
+        .ok()?;
+    let reg_text = reg_resp.into_string().ok()?;
+    let reg: serde_json::Value = serde_json::from_str(&reg_text).ok()?;
+    Some(
+        reg.get("name")
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or(asset_key),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::icon::png_bytes;
+
+    #[test]
+    fn sanitize_asset_keys() {
+        assert_eq!(sanitize_asset_key("Azur Promilia"), "azur-promilia");
+        assert_eq!(sanitize_asset_key("exhibit.png"), "exhibit");
+        assert_eq!(sanitize_asset_key("exhibit-icon.png"), "exhibit-icon");
+        assert_eq!(sanitize_asset_key(""), "game-icon");
+        assert_eq!(sanitize_asset_key("!!!"), "game-icon");
+        assert_eq!(sanitize_asset_key(&"a".repeat(100)).len(), 64);
+    }
 
     #[test]
     #[ignore = "needs network; uploads a tiny test PNG to catbox.moe"]

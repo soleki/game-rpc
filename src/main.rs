@@ -137,6 +137,25 @@ fn tray_log(msg: &str) {
     }
 }
 
+/// Upload an icon preferring the user's own portal app (returns
+/// "portal:<asset_name>", which renders in voice tiles too) and
+/// falling back to anonymous Catbox hosting (returns the file URL).
+fn upload_icon_best(
+    png: &[u8],
+    filename: &str,
+    asset_key: &str,
+    app_id: &str,
+    bot_token: &str,
+) -> Option<String> {
+    if !bot_token.trim().is_empty() && !app_id.trim().is_empty() {
+        if let Some(name) = upload::portal_upload_asset(app_id, bot_token, png, filename, asset_key)
+        {
+            return Some(format!("portal:{name}"));
+        }
+    }
+    upload::upload_image_to_catbox(png, filename)
+}
+
 fn open_url(url: &str) {
     let _ = Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
@@ -263,6 +282,7 @@ struct App {
     show_settings: bool,
     app_filter: String,
     client_id_input: String,
+    bot_token_input: String,
     show_custom_window: bool,
     custom_form: config::CustomStatus,
     custom_active: bool,
@@ -348,6 +368,8 @@ impl App {
                 .collect();
             for (exe_name, exe_path) in targets {
                 let tx = upload_tx.clone();
+                let portal_app_id = config.effective_client_id().to_string();
+                let portal_token = config.bot_token.clone();
                 std::thread::spawn(move || {
                     if let Some(url) =
                         icon::extract_best_icon_rgba(&exe_path).and_then(|(rgba, w, h)| {
@@ -363,7 +385,7 @@ impl App {
                                     }
                                 })
                                 .collect();
-                            upload::upload_image_to_catbox(&png, &format!("{stem}-icon.png"))
+                            upload_icon_best(&png, &format!("{stem}-icon.png"), &stem, &portal_app_id, &portal_token)
                         })
                     {
                         let _ = tx.send(UploadResult {
@@ -538,6 +560,7 @@ impl App {
 
         Self {
             client_id_input: config.client_id.clone(),
+            bot_token_input: config.bot_token.clone(),
             config,
             show_settings: show_settings_init,
             app_filter: String::new(),
@@ -682,6 +705,8 @@ impl App {
         self.steam_inflight.insert(exe_name.to_string());
         let tx = self.steam_tx.clone();
         let exe = exe_name.to_string();
+        let portal_app_id = self.config.effective_client_id().to_string();
+        let portal_token = self.config.bot_token.clone();
         std::thread::spawn(move || {
             let mut found = None;
             // Auto mode: the square exe icon first. Discord's slot is
@@ -701,7 +726,7 @@ impl App {
                             }
                         })
                         .collect();
-                    upload::upload_image_to_catbox(&png, &format!("{stem}-icon.png"))
+                    upload_icon_best(&png, &format!("{stem}-icon.png"), &stem, &portal_app_id, &portal_token)
                 });
             }
             // Steam by exact appid (portrait capsule preferred), then name search.
@@ -951,8 +976,10 @@ impl App {
         self.upload_inflight.insert(exe_name.to_string());
         let tx = self.upload_tx.clone();
         let exe = exe_name.to_string();
+        let portal_app_id = self.config.effective_client_id().to_string();
+        let portal_token = self.config.bot_token.clone();
         std::thread::spawn(move || {
-            let url = upload::upload_image_to_catbox(&bytes, &filename);
+            let url = upload_icon_best(&bytes, &filename, &filename, &portal_app_id, &portal_token);
             let _ = tx.send(UploadResult {
                 exe_name: exe,
                 url,
@@ -969,10 +996,12 @@ impl App {
         let exe = exe_name.to_string();
         let path = exe_path.to_string();
         let fname = filename.to_string();
+        let portal_app_id = self.config.effective_client_id().to_string();
+        let portal_token = self.config.bot_token.clone();
         std::thread::spawn(move || {
             let url = icon::extract_best_icon_rgba(&path).and_then(|(rgba, w, h)| {
                 let png = icon::png_bytes(&rgba, w, h);
-                upload::upload_image_to_catbox(&png, &fname)
+                upload_icon_best(&png, &fname, &exe, &portal_app_id, &portal_token)
             });
             let _ = tx.send(UploadResult {
                 exe_name: exe,
@@ -1077,7 +1106,18 @@ impl App {
             match r.url {
                 Some(url) => {
                     let mut applied = false;
-                    if let Some(e) = self.config.entry_mut(&r.exe_name) {
+                    if let Some(name) = url.strip_prefix("portal:") {
+                        // Portal asset: store as asset_key (image_url cleared
+                        // so the key is used in both image slots).
+                        if r.exe_name == "__custom_status__" {
+                            self.custom_form.image_url = name.to_string();
+                            applied = true;
+                        } else if let Some(e) = self.config.entry_mut(&r.exe_name) {
+                            e.asset_key = name.to_string();
+                            e.image_url = String::new();
+                            applied = true;
+                        }
+                    } else if let Some(e) = self.config.entry_mut(&r.exe_name) {
                         e.image_url = url.clone();
                         applied = true;
                     } else if r.exe_name == "__custom_status__" {
@@ -1096,8 +1136,11 @@ impl App {
                             self.resend_at = Some(Instant::now() + Duration::from_secs(20));
                         }
                         self.notice = Some(format!(
-                            "Uploaded {} icon to catbox.moe and set it as the Discord thumbnail: {url} (if that link ever dies, use Export icon PNG / Steam art instead)",
-                            r.exe_name
+                            "Uploaded {} icon and set it as the Discord thumbnail: {}",
+                            r.exe_name,
+                            url.strip_prefix("portal:")
+                                .map(|n| format!("portal asset '{n}'"))
+                                .unwrap_or_else(|| url.clone())
                         ));
                     }
                 }
@@ -1120,9 +1163,15 @@ impl App {
             self.steam_inflight.remove(&r.exe_name);
             if let Some(url) = r.url {
                 let is_icon_upload = url.contains("files.catbox.moe");
+                let portal_name = url.strip_prefix("portal:").map(|s| s.to_string());
                 let mut changed = false;
                 if let Some(e) = self.config.entry_mut(&r.exe_name) {
-                    if e.image_url.trim().is_empty() || r.force_replace {
+                    if let Some(name) = &portal_name {
+                        e.asset_key = name.clone();
+                        e.image_url = String::new();
+                        e.steam_ok = true;
+                        changed = true;
+                    } else if e.image_url.trim().is_empty() || r.force_replace {
                         e.image_url = url;
                         e.steam_ok = true;
                         changed = true;
@@ -2249,6 +2298,26 @@ impl App {
         if self.config.client_id.trim().is_empty() && !config::BUNDLED_CLIENT_ID.is_empty() {
             ui.label(RichText::new("No personal ID set — using the bundled default app. Paste your own ID above only if you want a different profile name/art.").weak());
         }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Bot Token (optional)").strong());
+        ui.horizontal_wrapped(|ui| {
+            let token_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.bot_token_input)
+                    .desired_width(260.0)
+                    .password(true)
+                    .hint_text("Bot token for your own portal app"),
+            );
+            if token_resp.changed() {
+                self.config.bot_token = self.bot_token_input.trim().to_string();
+                self.save();
+            }
+        });
+        ui.label(
+            RichText::new("With a token, game icons auto-upload to your portal app as assets (they then show in voice tiles too). Stored only in your local config file — never share it.")
+                .weak()
+                .size(11.0),
+        );
 
         egui::CollapsingHeader::new("How to create the free Application ID (2 minutes)")
             .default_open(self.config.effective_client_id().is_empty())
