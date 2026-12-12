@@ -1576,7 +1576,7 @@ impl App {
                 ("Discord not open", col(0xfa, 0xa8, 0x1f))
             };
             ui.horizontal(|ui| {
-                let narrow_header = ui.available_width() < 470.0;
+                let narrow_header = ui.available_width() < 560.0;
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Game RPC").strong().size(22.0));
                     ui.label(
@@ -1799,7 +1799,7 @@ impl App {
 
     fn apps_tab(&mut self, ui: &mut egui::Ui) {
         let mut add_clicked = false;
-        if ui.available_width() > 520.0 {
+        if ui.available_width() > 560.0 {
             // Wide layout: heading + counter left, Add/Search right-aligned.
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Managed Apps & Games").strong().size(16.0));
@@ -1813,7 +1813,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.app_filter)
-                            .desired_width(130.0)
+                            .desired_width(115.0)
                             .hint_text("Search"),
                     );
                     if ui.button("+ Add .exe manually…").clicked() {
@@ -2507,7 +2507,7 @@ fn main() -> Result<(), eframe::Error> {
     let (rgba, w, h) = make_icon_rgba(128);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Game RPC")
-        .with_inner_size([540.0, 650.0])
+        .with_inner_size([580.0, 650.0])
         .with_min_inner_size([430.0, 560.0])
         .with_icon(egui::IconData {
             rgba,
