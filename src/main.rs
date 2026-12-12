@@ -347,6 +347,7 @@ struct App {
     pending_title: String,
     session_ignored: HashSet<String>,
     resend_at: Option<Instant>,
+    save_deadline: Option<Instant>,
     current: Option<Current>,
     last_shown_exe: Option<String>,
     blur_since: Option<Instant>,
@@ -512,8 +513,8 @@ impl App {
                 let mut tick = 0u32;
                 loop {
                     tick = tick.wrapping_add(1);
-                    if tick % 6 == 0 {
-                        // Periodic wake (~540ms) so detection polling can
+                    if tick % 33 == 0 {
+                        // Periodic wake (~1s) so detection polling can
                         // continue while the window is hidden to tray.
                         wake.request_repaint();
                     }
@@ -604,6 +605,7 @@ impl App {
             pending_title: String::new(),
             session_ignored: HashSet::new(),
             resend_at: None,
+            save_deadline: None,
             current: None,
             last_shown_exe: None,
             blur_since: None,
@@ -1190,6 +1192,21 @@ impl App {
         }
     }
 
+    /// Persist config and push/clear the live presence after edits.
+    /// Called immediately for toggle/button actions, and debounced
+    /// (600ms) after text edits so typing doesn't write to disk and
+    /// re-send the Discord activity on every keystroke.
+    fn flush_changes(&mut self) {
+        self.save();
+        if let Some(cur) = self.current.clone() {
+            let mode_now = self.config.entry(&cur.exe_name).map(|e| e.mode);
+            match mode_now {
+                Some(Mode::Blocked) => self.clear_current(),
+                _ => self.resend_current(),
+            }
+        }
+    }
+
     fn drain_uploads(&mut self) {
         let mut results = Vec::new();
         while let Ok(r) = self.upload_rx.try_recv() {
@@ -1542,6 +1559,13 @@ impl eframe::App for App {
         self.drain_uploads();
         self.drain_updates();
 
+        if let Some(t) = self.save_deadline {
+            if Instant::now() >= t {
+                self.save_deadline = None;
+                self.flush_changes();
+            }
+        }
+
         // Discord's image proxy sometimes needs a second SET_ACTIVITY push
         // after a newly applied thumbnail URL before the card renders it.
         if let Some(t) = self.resend_at {
@@ -1577,7 +1601,7 @@ impl eframe::App for App {
             }
         }
 
-        ctx.request_repaint_after(Duration::from_millis(400));
+        ctx.request_repaint_after(Duration::from_millis(1000));
         self.ui(ctx);
     }
 }
@@ -1637,19 +1661,7 @@ impl App {
                 ("Discord not open", col(0xfa, 0xa8, 0x1f))
             };
             ui.horizontal(|ui| {
-                let narrow_header = ui.available_width() < 560.0;
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Game RPC").strong().size(22.0));
-                    ui.label(
-                        RichText::new(if narrow_header {
-                            "Broadcasting your PC games"
-                        } else {
-                            "Automatically detecting and broadcasting games running on your PC"
-                        })
-                        .weak()
-                        .size(12.0),
-                    );
-                });
+                ui.label(RichText::new("Game RPC").strong().size(22.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     pill_frame(col(0x2b, 0x2d, 0x31)).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1688,8 +1700,6 @@ impl App {
                     if self.config.show_elapsed {
                         ui.label(RichText::new(format!("({})", format_elapsed(cur.started_secs))).weak());
                     }
-                } else if !self.config.paused {
-                    ui.label(RichText::new("Nothing showing yet — focus a game or app.").weak());
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Custom Status").clicked() {
@@ -1945,6 +1955,7 @@ impl App {
         let mut upload_idx: Option<usize> = None;
         let mut file_upload_idx: Option<usize> = None;
         let mut changed = false;
+        let mut changed_text = false;
 
         // Pre-load exe icons (extracted locally) so rows can show them.
         let ui_ctx = ui.ctx().clone();
@@ -2002,7 +2013,7 @@ impl App {
                                     let title_changed = title_resp.changed();
                                     title_resp.on_hover_text(format!("{}\n{}", entry.exe_name, entry.exe_path));
                                     if title_changed {
-                                        changed = true;
+                                        changed_text = true;
                                     }
                                     if is_live {
                                         pill_frame(egui::Color32::from_rgba_premultiplied(35, 165, 90, 45)).show(ui, |ui| {
@@ -2049,7 +2060,7 @@ impl App {
                                         .add(egui::TextEdit::singleline(&mut entry.details_text).desired_width(240.0).hint_text("Custom details line (optional)"))
                                         .changed()
                                     {
-                                        changed = true;
+                                        changed_text = true;
                                     }
                                 });
                                 ui.horizontal(|ui| {
@@ -2058,7 +2069,7 @@ impl App {
                                         .add(egui::TextEdit::singleline(&mut entry.state_text).desired_width(240.0).hint_text("Custom state line (optional)"))
                                         .changed()
                                     {
-                                        changed = true;
+                                        changed_text = true;
                                     }
                                 });
                                 let mut elapsed_on =
@@ -2073,7 +2084,7 @@ impl App {
                                         .add(egui::TextEdit::singleline(&mut entry.image_url).desired_width(240.0).hint_text("https://…jpg"))
                                         .changed()
                                     {
-                                        changed = true;
+                                        changed_text = true;
                                     }
                                     if ui.button("Steam ↻").clicked() {
                                         want_fetch = true;
@@ -2085,7 +2096,7 @@ impl App {
                                         .add(egui::TextEdit::singleline(&mut entry.asset_key).desired_width(140.0).hint_text("portal art key"))
                                         .changed()
                                     {
-                                        changed = true;
+                                        changed_text = true;
                                     }
                                 });
                                 ui.horizontal_wrapped(|ui| {
@@ -2229,17 +2240,13 @@ impl App {
             }
         }
         if changed {
-            self.save();
-            // Live show/hide: if the currently shown app was unticked,
-            // clear it from Discord right away; otherwise refresh
-            // (covers renames, image changes, ticking on).
-            if let Some(cur) = self.current.clone() {
-                let mode_now = self.config.entry(&cur.exe_name).map(|e| e.mode);
-                match mode_now {
-                    Some(Mode::Blocked) => self.clear_current(),
-                    _ => self.resend_current(),
-                }
-            }
+            // Actions (toggles/buttons) apply immediately (incl. live
+            // show/hide of the currently shown app); text edits are
+            // debounced below via save_deadline -> flush_changes.
+            self.save_deadline = None;
+            self.flush_changes();
+        } else if changed_text {
+            self.save_deadline = Some(Instant::now() + Duration::from_millis(600));
         }
         if let (Some(exe), Some(term)) = (fetch_exe, fetch_term) {
             self.steam_tried_session.remove(&exe);
@@ -2467,8 +2474,7 @@ impl App {
                 .add(egui::TextEdit::singleline(&mut self.config.state_text).desired_width(160.0))
                 .changed()
             {
-                self.save();
-                self.resend_current();
+                self.save_deadline = Some(Instant::now() + Duration::from_millis(600));
             }
         });
         let mut minimize = self.config.minimize_to_tray;
@@ -2602,6 +2608,7 @@ fn main() -> Result<(), eframe::Error> {
     let (rgba, w, h) = make_icon_rgba(128);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Game RPC")
+        .with_resizable(false)
         .with_inner_size([580.0, 650.0])
         .with_min_inner_size([430.0, 560.0])
         .with_icon(egui::IconData {
