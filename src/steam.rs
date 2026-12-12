@@ -30,7 +30,9 @@ fn make_agent() -> ureq::Agent {
 /// Exact art for a Steam appid (no name-search ambiguity).
 pub fn fetch_by_appid(appid: &str) -> Option<String> {
     let agent = make_agent();
-    for suffix in ["capsule_616x353.jpg", "header.jpg"] {
+    // Portrait first: Discord's slot is square, so a portrait capsule
+    // crops far better than a landscape one (which loses its edges).
+    for suffix in ["capsule_600x900.jpg", "capsule_616x353.jpg", "header.jpg"] {
         let url = format!(
             "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appid}/{suffix}"
         );
@@ -118,6 +120,13 @@ pub fn fetch_capsule(term: &str) -> Option<String> {
     let tiny_full = first.get("tiny_image").and_then(|t| t.as_str()).unwrap_or("");
     let tiny = tiny_full.split('?').next().unwrap_or(tiny_full);
     let id = first.get("id").and_then(|i| i.as_u64());
+
+    // Candidate 0: canonical art by appid (portrait capsule preferred).
+    if let Some(id) = id {
+        if let Some(u) = fetch_by_appid(&id.to_string()) {
+            return Some(u);
+        }
+    }
 
     // Candidate 1: larger capsule at the same CDN path as the small one.
     if !tiny.is_empty() {

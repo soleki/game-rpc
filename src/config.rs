@@ -77,6 +77,15 @@ impl AppEntry {
             manual: false,
         }
     }
+    /// True when this entry's thumbnail is an auto-fetched landscape
+    /// Steam capsule (616×353 or 231×87) — Discord square-crops those
+    /// badly, so they get migrated to the square exe icon at startup.
+    pub fn has_auto_landscape_steam_capsule(&self) -> bool {
+        self.steam_ok
+            && (self.image_url.contains("capsule_616x353")
+                || self.image_url.contains("capsule_231x87"))
+    }
+
     pub fn large_image(&self) -> Option<String> {
         if !self.image_url.trim().is_empty() {
             Some(proxied_image_url(self.image_url.trim()))
@@ -234,6 +243,23 @@ mod tests {
             proxied_image_url("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1245620/capsule_616x353.jpg"),
             "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1245620/capsule_616x353.jpg"
         );
+    }
+
+    #[test]
+    fn landscape_capsule_detection() {
+        let mut e = AppEntry::new(
+            "game.exe".into(),
+            "C:\\game.exe".into(),
+            "Game".into(),
+            Mode::Allowed,
+        );
+        e.image_url =
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1/capsule_616x353.jpg".into();
+        assert!(!e.has_auto_landscape_steam_capsule()); // not auto-fetched (steam_ok=false)
+        e.steam_ok = true;
+        assert!(e.has_auto_landscape_steam_capsule());
+        e.image_url = "https://files.catbox.moe/abc.png".into();
+        assert!(!e.has_auto_landscape_steam_capsule());
     }
 
     #[test]

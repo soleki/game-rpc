@@ -63,9 +63,12 @@ That's it — the app never sees your password or token.
   or uploaded image file, and a Show elapsed time toggle. While
   live it takes precedence over game detection; the preset saves.
 - **Thumbnails (per game, in priority order):** your manual Image URL
-  or portal Asset key → exact Steam art resolved by *appid* from the
-  game's `appmanifest_*.acf` (matched via its install folder) → Steam
-  store search by name (no API key) → your Discord app's default icon.
+  or portal Asset key → square exe icon uploaded automatically
+  (Discord's slot is square; landscape capsules get centre-cropped)
+  → Steam portrait capsule resolved by *appid* from the game's
+  `appmanifest_*.acf` → Steam store search by name (no API key) →
+  your Discord app's default icon. The manual Steam ↻ button fetches
+  Steam art on demand and replaces the current thumbnail.
   Discord only accepts a public image URL or a portal-uploaded asset
   key, never a local file. The exe's own icon is shown in the app's
   prompt/list for identification, and **Export icon PNG** (largest
@@ -75,7 +78,9 @@ That's it — the app never sees your password or token.
   fills the app's Image URL with the returned public link — convenient,
   but that third-party host's links aren't guaranteed permanent. The
   *Auto-upload exe icon* setting (default on) does that upload
-  automatically when a game has no thumbnail from any other source.
+  automatically when a game has no thumbnail from any other source,
+  and one-time repairs older auto-fetched landscape Steam capsules
+  to the square icon at startup.
   The game name is sent as the activity title (Settings toggle), so
   the card reads "Playing \<game\>" instead of your app's name.
   Rename any game in the detection prompt or the *Title:* field in

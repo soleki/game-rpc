@@ -236,6 +236,7 @@ enum TrayAction {
 struct SteamResult {
     exe_name: String,
     url: Option<String>,
+    force_replace: bool,
 }
 
 struct UploadResult {
@@ -334,6 +335,45 @@ impl App {
         let (upload_tx, upload_rx) = channel::<UploadResult>();
         // Self-update results.
         let (update_tx, update_rx) = channel::<UpdateEvent>();
+
+        // One-time repair: entries auto-fetched as landscape Steam
+        // capsules (616×353 / 231×87, which Discord square-crops badly)
+        // get replaced with the square exe icon upload.
+        if config.auto_upload_icon {
+            let targets: Vec<(String, String)> = config
+                .apps
+                .iter()
+                .filter(|e| e.has_auto_landscape_steam_capsule())
+                .map(|e| (e.exe_name.clone(), e.exe_path.clone()))
+                .collect();
+            for (exe_name, exe_path) in targets {
+                let tx = upload_tx.clone();
+                std::thread::spawn(move || {
+                    if let Some(url) =
+                        icon::extract_best_icon_rgba(&exe_path).and_then(|(rgba, w, h)| {
+                            let png = icon::png_bytes(&rgba, w, h);
+                            let stem: String = exe_name
+                                .trim_end_matches(".exe")
+                                .chars()
+                                .map(|c| {
+                                    if c.is_alphanumeric() || c == '-' || c == '_' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            upload::upload_image_to_catbox(&png, &format!("{stem}-icon.png"))
+                        })
+                    {
+                        let _ = tx.send(UploadResult {
+                            exe_name: exe_name.clone(),
+                            url: Some(url),
+                        });
+                    }
+                });
+            }
+        }
 
         // Tray event forwarding thread (pokes egui to repaint even when hidden).
         let (tray_tx, tray_rx) = channel::<TrayAction>();
@@ -633,7 +673,8 @@ impl App {
         terms: Vec<String>,
         appid: Option<String>,
         exe_path: String,
-        icon_fallback: bool,
+        icon_first: bool,
+        force_replace: bool,
     ) {
         if self.steam_inflight.contains(exe_name) {
             return;
@@ -642,18 +683,11 @@ impl App {
         let tx = self.steam_tx.clone();
         let exe = exe_name.to_string();
         std::thread::spawn(move || {
-            // Exact Steam appid (from the game's own install folder) beats name search.
-            let mut found = appid.as_deref().and_then(steam::fetch_by_appid);
-            if found.is_none() {
-                for term in &terms {
-                    if let Some(u) = steam::fetch_capsule(term) {
-                        found = Some(u);
-                        break;
-                    }
-                }
-            }
-            // Last resort: upload the exe's own icon so Discord can show it.
-            if found.is_none() && icon_fallback && !exe_path.is_empty() {
+            let mut found = None;
+            // Auto mode: the square exe icon first. Discord's slot is
+            // square, so landscape Steam capsules get centre-cropped
+            // (edges/text sliced off) — the icon always fits correctly.
+            if icon_first && !exe_path.is_empty() {
                 found = icon::extract_best_icon_rgba(&exe_path).and_then(|(rgba, w, h)| {
                     let png = icon::png_bytes(&rgba, w, h);
                     let stem: String = exe
@@ -670,9 +704,22 @@ impl App {
                     upload::upload_image_to_catbox(&png, &format!("{stem}-icon.png"))
                 });
             }
+            // Steam by exact appid (portrait capsule preferred), then name search.
+            if found.is_none() {
+                found = appid.as_deref().and_then(steam::fetch_by_appid);
+            }
+            if found.is_none() {
+                for term in &terms {
+                    if let Some(u) = steam::fetch_capsule(term) {
+                        found = Some(u);
+                        break;
+                    }
+                }
+            }
             let _ = tx.send(SteamResult {
                 exe_name: exe,
                 url: found,
+                force_replace,
             });
         });
     }
@@ -704,6 +751,7 @@ impl App {
                 appid,
                 exe_path,
                 self.config.auto_upload_icon,
+                false,
             );
         }
     }
@@ -1050,7 +1098,7 @@ impl App {
                 let is_icon_upload = url.contains("files.catbox.moe");
                 let mut changed = false;
                 if let Some(e) = self.config.entry_mut(&r.exe_name) {
-                    if e.image_url.trim().is_empty() {
+                    if e.image_url.trim().is_empty() || r.force_replace {
                         e.image_url = url;
                         e.steam_ok = true;
                         changed = true;
@@ -2034,7 +2082,7 @@ impl App {
                 .entry(&exe)
                 .map(|e| (steam::appid_for_exe(&e.exe_path), e.exe_path.clone()))
                 .unwrap_or((None, String::new()));
-            self.spawn_steam(&exe, vec![term], appid, exe_path, false);
+            self.spawn_steam(&exe, vec![term], appid, exe_path, false, true);
             self.notice = Some("Looking up Steam art…".to_string());
         }
     }
