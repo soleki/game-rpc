@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/game-rpc.png" width="128" alt="Game RPC icon">
+</p>
+
 # Game RPC
 
 A tiny Rust tray app that shows **any game/app you focus** on your Discord
