@@ -45,6 +45,8 @@ pub struct PresenceData {
     pub details: Option<String>,
     pub state: Option<String>,
     pub large_image: Option<String>,
+    /// Small badge image (used in voice/streaming tiles). None = unset.
+    pub small_image: Option<String>,
     pub large_text: String,
     pub start_secs: i64,
 }
@@ -100,12 +102,25 @@ fn build_activity(p: &PresenceData) -> Activity<'_> {
     if p.start_secs > 0 {
         act = act.timestamps(Timestamps::new().start(p.start_secs));
     }
-    if let Some(img) = &p.large_image {
-        act = act.assets(
-            Assets::new()
-                .large_image(img.as_str())
-                .large_text(p.large_text.as_str()),
-        );
+    let has_large = p.large_image.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
+    let has_small = p.small_image.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
+    if has_large || has_small {
+        let mut assets = Assets::new();
+        if let Some(img) = &p.large_image {
+            if has_large {
+                assets = assets
+                    .large_image(img.as_str())
+                    .large_text(p.large_text.as_str());
+            }
+        }
+        if let Some(img) = &p.small_image {
+            if has_small {
+                assets = assets
+                    .small_image(img.as_str())
+                    .small_text(p.large_text.as_str());
+            }
+        }
+        act = act.assets(assets);
     }
     act
 }

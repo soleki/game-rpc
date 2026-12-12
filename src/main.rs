@@ -815,12 +815,27 @@ impl App {
                 }),
             )
         };
+        // Voice/streaming tiles use the small image; mirror the square
+        // uploaded icon there so it doesn't fall back to the generic ?
+        // (Steam landscape art is left large-only to avoid a mini banner
+        // badge in the profile corner.)
+        let small_image = match &large_image {
+            Some(u)
+                if entry
+                    .map(|e| e.image_url.contains("files.catbox.moe"))
+                    .unwrap_or(false) =>
+            {
+                Some(u.clone())
+            }
+            _ => None,
+        };
         let _ = self.discord_tx.send(DiscordCmd::Set(PresenceData {
             kind: discord::PresenceKind::Playing,
             name,
             details,
             state,
             large_image,
+            small_image,
             large_text: display.clone(),
             start_secs: if elapsed_on { started_secs } else { 0 },
         }));
@@ -870,16 +885,18 @@ impl App {
             if t.is_empty() { None } else { Some(t.to_string()) }
         };
         let started = now_secs();
+        let large_image = if f.image_url.trim().is_empty() {
+            None
+        } else {
+            Some(config::proxied_image_url(f.image_url.trim()))
+        };
         let _ = self.discord_tx.send(DiscordCmd::Set(PresenceData {
             kind: discord::PresenceKind::from_str(&f.kind),
             name: Some(title.clone()),
             details,
             state,
-            large_image: if f.image_url.trim().is_empty() {
-                None
-            } else {
-                Some(config::proxied_image_url(f.image_url.trim()))
-            },
+            large_image: large_image.clone(),
+            small_image: large_image,
             large_text: title.clone(),
             start_secs: if f.show_elapsed { started } else { 0 },
         }));
