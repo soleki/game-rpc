@@ -815,19 +815,15 @@ impl App {
                 }),
             )
         };
-        // Voice/streaming tiles use the small image; mirror the square
-        // uploaded icon there so it doesn't fall back to the generic ?
-        // Portal asset keys MUST be in both slots: the voice tile only
-        // reliably renders app-assets (portal uploads), not external
-        // mp:external URLs. Steam landscape art stays large-only to
-        // avoid a mini banner badge in the profile corner.
+        // Voice/streaming tiles only reliably render portal app-assets.
+        // Send small_image ONLY for portal asset keys (in both slots);
+        // for external URLs leave it unset so the tile falls back to
+        // the portal App Icon instead of failing on the external fetch
+        // and showing the generic ? placeholder.
         let small_image = match &large_image {
             Some(u)
                 if entry
-                    .map(|e| {
-                        e.image_url.contains("files.catbox.moe")
-                            || !e.asset_key.trim().is_empty()
-                    })
+                    .map(|e| e.image_url.trim().is_empty() && !e.asset_key.trim().is_empty())
                     .unwrap_or(false) =>
             {
                 Some(u.clone())
@@ -901,7 +897,13 @@ impl App {
             details,
             state,
             large_image: large_image.clone(),
-            small_image: large_image,
+            // External URLs: leave small unset so voice tiles fall back
+            // to the portal App Icon; asset keys go in both slots.
+            small_image: if f.image_url.trim().starts_with("http") {
+                None
+            } else {
+                large_image
+            },
             large_text: title.clone(),
             start_secs: if f.show_elapsed { started } else { 0 },
         }));
