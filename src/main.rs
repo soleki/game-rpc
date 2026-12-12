@@ -857,18 +857,30 @@ impl App {
                 }),
             )
         };
-        // Voice/streaming tiles only reliably render portal app-assets.
-        // Send small_image ONLY for portal asset keys (in both slots);
-        // for external URLs leave it unset so the tile falls back to
-        // the portal App Icon instead of failing on the external fetch
-        // and showing the generic ? placeholder.
+        // Voice/streaming tiles use the small image. Send the DIRECT
+        // Catbox URL there (no Weserv query string for Discord's sized
+        // variant generation to choke on) while the large image keeps
+        // the proven Weserv route that renders correctly on profiles.
+        // Portal asset keys (if manually configured) go in both slots.
         let small_image = match &large_image {
-            Some(u)
+            Some(u) => {
                 if entry
+                    .map(|e| e.image_url.contains("files.catbox.moe"))
+                    .unwrap_or(false)
+                {
+                    Some(
+                        entry
+                            .map(|e| e.image_url.trim().to_string())
+                            .unwrap_or_else(|| u.clone()),
+                    )
+                } else if entry
                     .map(|e| e.image_url.trim().is_empty() && !e.asset_key.trim().is_empty())
-                    .unwrap_or(false) =>
-            {
-                Some(u.clone())
+                    .unwrap_or(false)
+                {
+                    Some(u.clone())
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -933,19 +945,21 @@ impl App {
         } else {
             Some(config::proxied_image_url(f.image_url.trim()))
         };
+        // Direct Catbox URL for the small (voice tile) slot; see send_presence.
+        let small_image = if f.image_url.contains("files.catbox.moe") {
+            Some(f.image_url.trim().to_string())
+        } else if f.image_url.trim().starts_with("http") {
+            None
+        } else {
+            large_image.clone()
+        };
         let _ = self.discord_tx.send(DiscordCmd::Set(PresenceData {
             kind: discord::PresenceKind::from_str(&f.kind),
             name: Some(title.clone()),
             details,
             state,
             large_image: large_image.clone(),
-            // External URLs: leave small unset so voice tiles fall back
-            // to the portal App Icon; asset keys go in both slots.
-            small_image: if f.image_url.trim().starts_with("http") {
-                None
-            } else {
-                large_image
-            },
+            small_image,
             large_text: title.clone(),
             start_secs: if f.show_elapsed { started } else { 0 },
         }));
