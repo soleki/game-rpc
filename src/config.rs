@@ -189,6 +189,18 @@ impl Default for Config {
 pub const BUNDLED_CLIENT_ID: &str = "1581292495793557616";
 
 impl Config {
+    /// "Broadcast even when not focused" and "auto-clear on blur" are
+    /// contradictory; broadcast wins if an older config has both on.
+    /// Returns true if the config was changed.
+    pub fn resolve_conflicting_toggles(&mut self) -> bool {
+        if self.auto_clear_on_blur && self.broadcast_running_games {
+            self.auto_clear_on_blur = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// The ID actually used for Discord IPC: user's Settings ID if set,
     /// otherwise the bundled default (may be empty).
     pub fn effective_client_id(&self) -> &str {
@@ -240,6 +252,17 @@ mod tests {
         assert_eq!(e.state_text, "");
         assert_eq!(e.show_elapsed, None);
         assert!(!e.manual);
+    }
+
+    #[test]
+    fn conflicting_toggles_resolve_to_broadcast() {
+        let mut cfg = Config::default();
+        cfg.auto_clear_on_blur = true;
+        cfg.broadcast_running_games = true;
+        assert!(cfg.resolve_conflicting_toggles());
+        assert!(!cfg.auto_clear_on_blur);
+        assert!(cfg.broadcast_running_games);
+        assert!(!cfg.resolve_conflicting_toggles());
     }
 
     #[test]

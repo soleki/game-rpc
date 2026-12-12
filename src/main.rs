@@ -42,33 +42,9 @@ fn format_elapsed(start_secs: i64) -> String {
     }
 }
 
-/// Windows blocks background processes from stealing focus. The Alt-key
-/// trick (synthesize Alt down/up, then SetForegroundWindow) is the standard
-/// workaround tray apps use so a prompt actually comes to the front.
-fn bring_window_to_front(title: &str) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, FindWindowW, FlashWindowEx, SetForegroundWindow, FLASHW_ALL,
-        FLASHW_TIMERNOFG, FLASHWINFO,
-    };
-    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, windows::core::PCWSTR(wide.as_ptr())) {
-            keybd_event(VK_MENU.0 as u8, 0, windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0), 0);
-            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = BringWindowToTop(hwnd);
-            let mut fi = FLASHWINFO {
-                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                hwnd,
-                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
-                uCount: 3,
-                dwTimeout: 0,
-            };
-            let _ = FlashWindowEx(&mut fi);
-        }
-    }
-}
+// NOTE: intentionally no bring-to-front/focus-stealing helper. Detection
+// prompts never pop the window to the front (and never synthesize keys —
+// an earlier Alt-press trick triggered users' Alt-bound hotkeys).
 
 // ---------------------------------------------------------------------------
 // Discord-inspired dark theme helpers
@@ -325,6 +301,7 @@ struct App {
     quit_shared: std::sync::Arc<AtomicBool>,
     tray_pause_item: Option<CheckMenuItem>,
     tray_pause_sent: bool,
+    tray_tooltip_alert: bool,
     _tray_icon: Option<TrayIcon>,
     _port_guard: Option<TcpListener>,
 }
@@ -333,7 +310,10 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, listener: TcpListener) -> Self {
         cc.egui_ctx.set_visuals(discord_visuals());
         let ctx = cc.egui_ctx.clone();
-        let config = config::load();
+        let mut config = config::load();
+        if config.resolve_conflicting_toggles() {
+            let _ = config::save(&config);
+        }
         // A stale "paused" from last session is fine to keep; tray reflects it.
 
         // Discord thread.
@@ -428,13 +408,10 @@ impl App {
                         }
                         wake.send_viewport_cmd(ViewportCommand::Visible(v));
                         if v {
+                            // User explicitly clicked the tray icon: showing
+                            // the window in front is expected here.
                             wake.send_viewport_cmd(ViewportCommand::Focus);
-                            let wake_fg = wake.clone();
-                            wake_fg.request_repaint();
-                            std::thread::spawn(|| {
-                                std::thread::sleep(Duration::from_millis(120));
-                                bring_window_to_front("Game RPC");
-                            });
+                            wake.request_repaint();
                         }
                         tray_log(&format!("toggle -> visible={v}"));
                     }
@@ -559,6 +536,7 @@ impl App {
             quit_shared,
             tray_pause_item: Some(pause_item),
             tray_pause_sent,
+            tray_tooltip_alert: false,
             _tray_icon: tray_icon,
             _port_guard: Some(listener),
         }
@@ -1100,7 +1078,7 @@ impl App {
         }
     }
 
-    fn poll_foreground(&mut self, ctx: &Context) {
+    fn poll_foreground(&mut self, _ctx: &Context) {
         // Drop a pending prompt whose app has closed.
         if let Some(p) = &self.pending {
             if !detect::process_alive(p.pid) {
@@ -1303,11 +1281,10 @@ impl App {
                         self.pending_title =
                             detect::default_display_name(&app.title, &app.exe_name);
                         self.pending = Some(app.clone());
-                        self.set_window_visible(ctx, true);
-                        std::thread::spawn(|| {
-                            std::thread::sleep(Duration::from_millis(350));
-                            bring_window_to_front("Game RPC");
-                        });
+                        // No pop-up: detection never steals focus or even
+                        // shows the window. The prompt waits in the window
+                        // (tray tooltip flags it) until the user opens it.
+                        tray_log("pending created (no pop-up)");
                     }
                 } else {
                     self.ensure_entry(&app, Mode::Allowed);
@@ -1368,6 +1345,20 @@ impl eframe::App for App {
             if self.tray_pause_sent != self.config.paused {
                 item.set_checked(self.config.paused);
                 self.tray_pause_sent = self.config.paused;
+            }
+        }
+
+        // Flag a waiting detection prompt via the tray tooltip (the
+        // window itself never pops to the front for detections).
+        let pending_alert = self.pending.is_some();
+        if self.tray_tooltip_alert != pending_alert {
+            self.tray_tooltip_alert = pending_alert;
+            if let Some(icon) = &self._tray_icon {
+                let _ = icon.set_tooltip(Some(if pending_alert {
+                    "Game RPC — new app detected, click to review"
+                } else {
+                    "Game RPC — shows your game on Discord"
+                }));
             }
         }
 
@@ -2240,6 +2231,10 @@ impl App {
             .changed()
         {
             self.config.broadcast_running_games = broadcast_running;
+            if broadcast_running {
+                // Mutually exclusive: broadcast-unfocused wins over blur-clear.
+                self.config.auto_clear_on_blur = false;
+            }
             self.save();
         }
         let mut auto_upload = self.config.auto_upload_icon;
@@ -2271,6 +2266,10 @@ impl App {
             .changed()
         {
             self.config.auto_clear_on_blur = auto_clear;
+            if auto_clear {
+                // Mutually exclusive with broadcast-when-unfocused.
+                self.config.broadcast_running_games = false;
+            }
             self.save();
         }
         let mut autostart = self.config.autostart;
