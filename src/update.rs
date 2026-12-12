@@ -9,7 +9,7 @@ use std::time::Duration;
 /// GitHub `owner/repo` hosting the releases. The bundled default points
 /// at the maintainer's public repo; updates are fetched unauthenticated
 /// from the public GitHub API.
-pub const UPDATE_REPO: &str = "YOUR_GITHUB_USERNAME/game-rpc";
+pub const UPDATE_REPO: &str = "soleki/game-rpc";
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
