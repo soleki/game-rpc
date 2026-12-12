@@ -857,14 +857,21 @@ impl App {
                 }),
             )
         };
-        // Voice/streaming tiles use the small image. Send the DIRECT
-        // Catbox URL there (no Weserv query string for Discord's sized
-        // variant generation to choke on) while the large image keeps
-        // the proven Weserv route that renders correctly on profiles.
-        // Portal asset keys (if manually configured) go in both slots.
+        // Voice/sidebar tiles use the small image. External URLs fail
+        // there (generic ? badge, seen in profile corner too), while
+        // portal asset keys render. So: large keeps the proven Weserv
+        // external route that renders on profiles, and the small slot
+        // prefers the portal asset key when one is registered for this
+        // entry (auto-registered during the earlier migration), else
+        // the direct Catbox URL, else unset (App Icon fallback).
         let small_image = match &large_image {
             Some(u) => {
-                if entry
+                if let Some(key) = entry
+                    .map(|e| e.asset_key.trim())
+                    .filter(|k| !k.is_empty())
+                {
+                    Some(key.to_string())
+                } else if entry
                     .map(|e| e.image_url.contains("files.catbox.moe"))
                     .unwrap_or(false)
                 {
@@ -873,11 +880,6 @@ impl App {
                             .map(|e| e.image_url.trim().to_string())
                             .unwrap_or_else(|| u.clone()),
                     )
-                } else if entry
-                    .map(|e| e.image_url.trim().is_empty() && !e.asset_key.trim().is_empty())
-                    .unwrap_or(false)
-                {
-                    Some(u.clone())
                 } else {
                     None
                 }
