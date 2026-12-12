@@ -196,6 +196,20 @@ fn spawn_portal_migrations(
     }
 }
 
+/// Parse `--apply-update <downloaded> <current> <parent_pid>` argv.
+fn parse_updater_args(args: &[String]) -> Option<(std::path::PathBuf, std::path::PathBuf, u32)> {
+    if args.len() >= 5 && args[1] == "--apply-update" {
+        let parent_pid = args[4].parse().ok()?;
+        Some((
+            std::path::PathBuf::from(&args[2]),
+            std::path::PathBuf::from(&args[3]),
+            parent_pid,
+        ))
+    } else {
+        None
+    }
+}
+
 fn open_url(url: &str) {
     let _ = Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
@@ -1077,20 +1091,52 @@ impl App {
         });
     }
 
-    fn install_update(&self, downloaded: &std::path::Path) -> ! {
+    fn install_update(&mut self, downloaded: &std::path::Path) {
+        // Windows cannot overwrite a running exe. Relaunch ourselves in
+        // --apply-update mode (see main()): the child waits for this
+        // process to exit, copies the download over the current exe,
+        // and starts the new version. No cmd/shell involved (a previous
+        // cmd /C one-liner broke on quoting and flashed a cmd window).
+        // The child must run from a TEMP COPY of the exe: if it ran from
+        // the destination path itself, Windows would lock that file and
+        // every copy attempt would fail with os error 32.
         let current = std::env::current_exe().unwrap_or_default();
-        // Windows cannot overwrite a running exe: wait for this process
-        // to exit, copy over, then relaunch.
-        let script = format!(
-            "ping -n 3 127.0.0.1 >nul & copy /Y \"{}\" \"{}\" >nul & start \"\" \"{}\"",
-            downloaded.display(),
-            current.display(),
+        let pid = std::process::id();
+        let updater_copy = std::env::temp_dir().join("gamerpc-updater.exe");
+        tray_log(&format!(
+            "spawning updater child ({}) for {}",
+            updater_copy.display(),
             current.display()
-        );
-        let _ = Command::new("cmd").args(["/C", &script]).spawn();
-        let _ = self.discord_tx.send(DiscordCmd::Shutdown);
-        tray_log("update installed; exiting for replacement script");
-        std::process::exit(0);
+        ));
+        if let Err(e) = std::fs::copy(&current, &updater_copy) {
+            tray_log(&format!("updater self-copy failed: {e}"));
+            self.notice = Some(format!(
+                "Update could not be prepared ({e}). Close the app and download the new version manually from GitHub."
+            ));
+            // Stay in the (old) app rather than stranding the user.
+            return;
+        }
+        match Command::new(&updater_copy)
+            .args([
+                "--apply-update",
+                &downloaded.to_string_lossy(),
+                &current.to_string_lossy(),
+                &pid.to_string(),
+            ])
+            .spawn()
+        {
+            Ok(_) => {
+                let _ = self.discord_tx.send(DiscordCmd::Shutdown);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                tray_log(&format!("updater spawn failed: {e}"));
+                self.notice = Some(format!(
+                    "Update could not start ({e}). Download the new version manually from GitHub."
+                ));
+                return;
+            }
+        }
     }
 
     fn drain_updates(&mut self) {
@@ -2495,6 +2541,40 @@ impl App {
 // ---------------------------------------------------------------------------
 
 fn main() -> Result<(), eframe::Error> {
+    // Self-update helper mode: wait for the parent process to exit,
+    // replace the exe, relaunch it, and quit (no GUI, no shell).
+    let args: Vec<String> = std::env::args().collect();
+    if let Some((downloaded, current, parent_pid)) = parse_updater_args(&args) {
+        tray_log("updater mode started");
+        if parent_pid != 0 {
+            for _ in 0..150 {
+                if !detect::process_alive(parent_pid) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        let mut copied = false;
+        for attempt in 0..20 {
+            match std::fs::copy(&downloaded, &current) {
+                Ok(_) => {
+                    tray_log("update copy ok");
+                    copied = true;
+                    break;
+                }
+                Err(e) => {
+                    tray_log(&format!("update copy attempt {attempt} failed: {e}"));
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+        if !copied {
+            tray_log("update copy FAILED - relaunching existing exe");
+        }
+        let _ = Command::new(&current).spawn();
+        return Ok(());
+    }
+
     // Single-instance guard: hold a localhost port for the process lifetime.
     let listener = match TcpListener::bind("127.0.0.1:47821") {
         Ok(l) => l,
@@ -2523,4 +2603,28 @@ fn main() -> Result<(), eframe::Error> {
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, listener)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_updater_args() {
+        let args: Vec<String> = [
+            "GameRPC.exe",
+            "--apply-update",
+            r"C:\Temp\new.exe",
+            r"H:\Discord rpc\GameRPC.exe",
+            "4242",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (dl, cur, pid) = parse_updater_args(&args).expect("should parse");
+        assert_eq!(dl, std::path::PathBuf::from(r"C:\Temp\new.exe"));
+        assert_eq!(cur, std::path::PathBuf::from(r"H:\Discord rpc\GameRPC.exe"));
+        assert_eq!(pid, 4242);
+        assert!(parse_updater_args(&["GameRPC.exe".to_string()]).is_none());
+    }
 }

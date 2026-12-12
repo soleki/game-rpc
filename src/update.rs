@@ -64,12 +64,23 @@ fn agent() -> ureq::Agent {
 
 pub fn fetch_latest() -> Result<LatestRelease, String> {
     let url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
-    let resp = agent()
+    let resp = match agent()
         .get(&url)
-        .set("User-Agent", "GameRPC-Updater")
+        .set(
+            "User-Agent",
+            "GameRPC/0.2.3 (+https://github.com/soleki/game-rpc)",
+        )
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("GitHub request failed: {e}"))?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            let snippet: String = body.chars().take(160).collect();
+            return Err(format!("GitHub HTTP {code}: {snippet}"));
+        }
+        Err(e) => return Err(format!("GitHub request failed: {e}")),
+    };
     let body = resp.into_string().map_err(|e| format!("Bad response: {e}"))?;
     parse_latest_release(&body).ok_or_else(|| "No downloadable release asset found.".to_string())
 }
@@ -78,7 +89,10 @@ pub fn download_asset(url: &str, dest: &Path) -> Result<(), String> {
     use std::io::Read as _;
     let resp = agent()
         .get(url)
-        .set("User-Agent", "GameRPC-Updater")
+        .set(
+            "User-Agent",
+            "GameRPC/0.2.3 (+https://github.com/soleki/game-rpc)",
+        )
         .call()
         .map_err(|e| format!("Download failed: {e}"))?;
     let mut bytes = Vec::new();
@@ -100,6 +114,19 @@ mod tests {
         assert!(!is_newer("v0.2.0", "0.2.0"));
         assert!(!is_newer("0.1.9", "0.2.0"));
         assert!(is_newer("v1.0.0-beta", "0.9.9"));
+    }
+
+    #[test]
+    #[ignore = "needs network; downloads the live release asset"]
+    fn live_downloads_release_asset() {
+        let latest = fetch_latest().expect("latest release");
+        assert!(is_newer(&latest.tag, "0.0.1"), "tag: {}", latest.tag);
+        let dest = std::env::temp_dir().join("gamerpc-update-live-test.exe");
+        download_asset(&latest.asset_url, &dest).expect("download asset");
+        let bytes = std::fs::read(&dest).unwrap_or_default();
+        let _ = std::fs::remove_file(&dest);
+        assert!(bytes.len() > 1_000_000, "asset too small: {} bytes", bytes.len());
+        assert_eq!(&bytes[0..2], b"MZ", "expected a Windows PE executable");
     }
 
     #[test]
