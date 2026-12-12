@@ -294,6 +294,67 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "live portal probe using token from local config (prints no secrets)"]
+    fn portal_register_probe() {
+        let path = crate::config::config_path();
+        let text = std::fs::read_to_string(&path).expect("config readable");
+        let cfg: serde_json::Value = serde_json::from_str(&text).expect("config json");
+        let token = cfg.get("bot_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let appid = cfg.get("client_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        assert!(!token.is_empty() && !appid.is_empty(), "missing token/appid in config");
+        let png = png_bytes(&[255, 0, 0, 255], 1, 1);
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .build();
+        let auth = format!("Bot {token}");
+        let init_body = serde_json::json!({"filename": "probe.png", "file_size": png.len()}).to_string();
+        let init_resp = agent
+            .post(&format!("https://discord.com/api/v10/applications/{appid}/assets/upload"))
+            .set("Authorization", &auth)
+            .set("Content-Type", "application/json")
+            .send_bytes(init_body.as_bytes())
+            .expect("step1 init");
+        let init_text = init_resp.into_string().expect("step1 body");
+        println!("step1: {init_text}");
+        let init: serde_json::Value = serde_json::from_str(&init_text).expect("step1 json");
+        let upload_url = init.get("upload_url").and_then(|v| v.as_str()).expect("upload_url");
+        let upload_filename = init.get("upload_filename").and_then(|v| v.as_str()).expect("upload_filename");
+        agent
+            .put(upload_url)
+            .set("Content-Type", "image/png")
+            .set("Content-Length", &png.len().to_string())
+            .send_bytes(&png)
+            .expect("step2 PUT");
+        println!("step2 PUT ok");
+        let reg_body = serde_json::json!({
+            "key": "gamerpc-probe-2",
+            "upload_filename": upload_filename,
+            "visibility": "public",
+        })
+        .to_string();
+        let reg_resp = agent
+            .post(&format!("https://discord.com/api/v10/applications/{appid}/assets"))
+            .set("Authorization", &auth)
+            .set("Content-Type", "application/json")
+            .send_bytes(reg_body.as_bytes())
+            .expect("step3 register");
+        let reg_text = reg_resp.into_string().expect("step3 body");
+        println!("step3 register: {reg_text}");
+        let reg: serde_json::Value = serde_json::from_str(&reg_text).expect("step3 json");
+        if let Some(id) = reg.get("id").and_then(|v| v.as_str()) {
+            let cdn = format!("https://cdn.discordapp.com/app-assets/{appid}/{id}.png?size=512");
+            match agent.get(&cdn).call() {
+                Ok(resp) => {
+                    let n = resp.into_string().map(|s| s.len()).unwrap_or(0);
+                    println!("CDN {cdn} -> ok bytes~{n}");
+                }
+                Err(e) => println!("CDN {cdn} -> FAILED {e:?}"),
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "needs network; uploads a tiny test PNG to catbox.moe"]
     fn uploads_tiny_png_live() {
         let rgba = vec![255u8, 0, 0, 255];
