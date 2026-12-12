@@ -817,12 +817,17 @@ impl App {
         };
         // Voice/streaming tiles use the small image; mirror the square
         // uploaded icon there so it doesn't fall back to the generic ?
-        // (Steam landscape art is left large-only to avoid a mini banner
-        // badge in the profile corner.)
+        // Portal asset keys MUST be in both slots: the voice tile only
+        // reliably renders app-assets (portal uploads), not external
+        // mp:external URLs. Steam landscape art stays large-only to
+        // avoid a mini banner badge in the profile corner.
         let small_image = match &large_image {
             Some(u)
                 if entry
-                    .map(|e| e.image_url.contains("files.catbox.moe"))
+                    .map(|e| {
+                        e.image_url.contains("files.catbox.moe")
+                            || !e.asset_key.trim().is_empty()
+                    })
                     .unwrap_or(false) =>
             {
                 Some(u.clone())
