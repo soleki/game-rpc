@@ -47,6 +47,11 @@ pub struct PresenceData {
     pub large_image: Option<String>,
     /// Small badge image (used in voice/streaming tiles). None = unset.
     pub small_image: Option<String>,
+    /// (pid, exe_name) of the game this presence belongs to. The IPC
+    /// thread watches it and clears/updates the activity when the game
+    /// exits — even while the UI is hidden to tray and its poll loop
+    /// is paused. None for manual custom statuses.
+    pub watch: Option<(u32, String)>,
     pub large_text: String,
     pub start_secs: i64,
 }
@@ -157,6 +162,56 @@ pub fn spawn(rx: Receiver<DiscordCmd>, status: SharedStatus) -> std::thread::Joi
                 Ok(DiscordCmd::Shutdown) => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+
+            // Background exit-watch: if the watched game has exited,
+            // follow a replacement PID (multi-process launchers) or
+            // clear the presence. Runs even while the UI is hidden to
+            // tray, where the egui frame/poll loop is suspended.
+            let watch_dead = match &desired {
+                Some(p) => match &p.watch {
+                    Some((pid, _)) => !crate::detect::process_alive(*pid),
+                    None => false,
+                },
+                None => false,
+            };
+            if watch_dead {
+                let exe_name = desired
+                    .as_ref()
+                    .and_then(|p| p.watch.as_ref().map(|w| w.1.clone()));
+                let replacement =
+                    exe_name.as_deref().and_then(crate::detect::find_pid_by_exe_name);
+                match replacement {
+                    Some(new_pid) => {
+                        crate::tray_log(&format!(
+                            "watched pid exited, following replacement pid {new_pid}"
+                        ));
+                        if let Some(p) = &mut desired {
+                            p.watch = Some((
+                                new_pid,
+                                exe_name.clone().unwrap_or_default(),
+                            ));
+                        }
+                        if let Some(p) = &mut applied {
+                            if p.watch.is_some() {
+                                p.watch = Some((
+                                    new_pid,
+                                    exe_name.clone().unwrap_or_default(),
+                                ));
+                            }
+                        }
+                    }
+                    None => {
+                        crate::tray_log(
+                            "watched game exited, clearing presence (background watch)",
+                        );
+                        desired = None;
+                        applied = None;
+                        if let Some(c) = client.as_mut() {
+                            let _ = c.clear_activity();
+                        }
+                    }
+                }
             }
 
             if current_id.trim().is_empty() {

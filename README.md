@@ -85,8 +85,10 @@ That's it — the app never sees your password or token.
   the card reads "Playing \<game\>" instead of your app's name.
   Rename any game in the detection prompt or the *Title:* field in
   *My Apps* — the change is saved and pushed to Discord live.
-- Presence clears when the shown game exits. Alt-Tabbing away does
-  **not** clear it (same as native Discord game detection).
+- Presence clears when the shown game exits (watched by the Discord
+  IPC thread, so it also clears while the app sits hidden in the
+  tray). Alt-Tabbing away does **not** clear it (same as native
+  Discord game detection), unless Auto-clear on blur is enabled.
 - Settings, allow/block list and image URLs persist in
   `%APPDATA%\GameRPC\config.json`.
 - Optional *Start with Windows* toggle adds a `HKCU\...\Run` entry.

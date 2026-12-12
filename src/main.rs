@@ -818,6 +818,7 @@ impl App {
         fallback_display: &str,
         large_image: Option<String>,
         started_secs: i64,
+        watch: Option<(u32, String)>,
     ) {
         let entry = self.config.entry(exe_name);
         let display = entry
@@ -908,6 +909,7 @@ impl App {
             large_image,
             small_image,
             large_text: display.clone(),
+            watch,
             start_secs: if elapsed_on { started_secs } else { 0 },
         }));
     }
@@ -928,7 +930,13 @@ impl App {
             ),
         };
         let started = now_secs();
-        self.send_presence(&app.exe_name.clone(), &display, large, started);
+        self.send_presence(
+            &app.exe_name.clone(),
+            &display,
+            large,
+            started,
+            Some((app.pid, app.exe_name.clone())),
+        );
         self.custom_active = false;
         self.last_shown_exe = Some(app.exe_name.clone());
         self.current = Some(Current {
@@ -977,6 +985,7 @@ impl App {
             large_image: large_image.clone(),
             small_image,
             large_text: title.clone(),
+            watch: None,
             start_secs: if f.show_elapsed { started } else { 0 },
         }));
         self.custom_active = true;
@@ -1012,7 +1021,13 @@ impl App {
             };
             cur.display_name = name.clone();
             self.current = Some(cur.clone());
-            self.send_presence(&cur.exe_name.clone(), &name, large, cur.started_secs);
+            self.send_presence(
+                &cur.exe_name.clone(),
+                &name,
+                large,
+                cur.started_secs,
+                Some((cur.pid, cur.exe_name.clone())),
+            );
         }
     }
 
