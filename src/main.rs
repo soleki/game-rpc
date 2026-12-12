@@ -1,0 +1,2372 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod detect;
+mod discord;
+mod icon;
+mod steam;
+mod update;
+mod upload;
+
+use config::{AppEntry, Config, Mode};
+use detect::DetectedApp;
+use discord::{DiscordCmd, PresenceData};
+use eframe::egui::{self, Context, RichText, ViewportCommand};
+use std::collections::{HashMap, HashSet};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn format_elapsed(start_secs: i64) -> String {
+    let s = (now_secs() - start_secs).max(0);
+    let (h, m, sec) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m}:{sec:02}")
+    }
+}
+
+/// Windows blocks background processes from stealing focus. The Alt-key
+/// trick (synthesize Alt down/up, then SetForegroundWindow) is the standard
+/// workaround tray apps use so a prompt actually comes to the front.
+fn bring_window_to_front(title: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, FindWindowW, FlashWindowEx, SetForegroundWindow, FLASHW_ALL,
+        FLASHW_TIMERNOFG, FLASHWINFO,
+    };
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, windows::core::PCWSTR(wide.as_ptr())) {
+            keybd_event(VK_MENU.0 as u8, 0, windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = BringWindowToTop(hwnd);
+            let mut fi = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            let _ = FlashWindowEx(&mut fi);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discord-inspired dark theme helpers
+// ---------------------------------------------------------------------------
+
+fn col(r: u8, g: u8, b: u8) -> egui::Color32 {
+    egui::Color32::from_rgb(r, g, b)
+}
+
+fn discord_visuals() -> egui::Visuals {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = col(0x1e, 0x1f, 0x22);
+    v.window_fill = col(0x2b, 0x2d, 0x31);
+    v.extreme_bg_color = col(0x11, 0x12, 0x14);
+    v.faint_bg_color = col(0x2b, 0x2d, 0x31);
+    v.code_bg_color = col(0x11, 0x12, 0x14);
+    v.window_stroke = egui::Stroke::new(1.0, col(0x23, 0x24, 0x26));
+    let rounding = egui::Rounding::same(8.0);
+    let hairline = egui::Stroke::new(1.0, col(0x3f, 0x41, 0x47));
+    for w in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        w.rounding = rounding;
+        w.bg_stroke = hairline;
+    }
+    v.widgets.noninteractive.bg_fill = col(0x2b, 0x2d, 0x31);
+    v.widgets.inactive.bg_fill = col(0x31, 0x33, 0x38);
+    v.widgets.hovered.bg_fill = col(0x3a, 0x3d, 0x42);
+    v.widgets.active.bg_fill = col(0x58, 0x65, 0xf2);
+    v.widgets.open.bg_fill = col(0x31, 0x33, 0x38);
+    v.selection.bg_fill = col(0x58, 0x65, 0xf2);
+    v.selection.stroke = egui::Stroke::new(1.0, col(0x58, 0x65, 0xf2));
+    v
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::default()
+        .fill(col(0x2b, 0x2d, 0x31))
+        .rounding(egui::Rounding::same(8.0))
+        .stroke(egui::Stroke::new(1.0, col(0x23, 0x24, 0x26)))
+        .inner_margin(egui::Margin::same(12.0))
+}
+
+fn pill_frame(fill: egui::Color32) -> egui::Frame {
+    egui::Frame::default()
+        .fill(fill)
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+}
+
+/// Emerald on/off switch (custom, egui has no built-in switch widget).
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 22.0), egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+    }
+    let bg = if *on {
+        col(0x23, 0xa5, 0x5a)
+    } else {
+        col(0x4b, 0x4e, 0x55)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::Rounding::same(11.0), bg);
+    let cx = if *on { rect.right() - 11.0 } else { rect.left() + 11.0 };
+    painter.circle_filled(egui::pos2(cx, rect.center().y), 8.0, egui::Color32::WHITE);
+    resp.on_hover_text(if *on { "On — click to hide" } else { "Off — click to show" })
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max {
+        trimmed.to_string()
+    } else {
+        format!("{}…", trimmed.chars().take(max.saturating_sub(1)).collect::<String>())
+    }
+}
+
+fn tray_log(msg: &str) {
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("gamerpc-tray.log"))
+    {
+        let _ = writeln!(f, "t={} {msg}", now_secs());
+    }
+}
+
+fn open_url(url: &str) {
+    let _ = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+}
+
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let status = if enabled {
+        let value = format!("\"{}\"", exe.display());
+        Command::new("reg")
+            .args(["add", key, "/v", "GameRPC", "/t", "REG_SZ", "/d", &value, "/f"])
+            .status()
+    } else {
+        Command::new("reg")
+            .args(["delete", key, "/v", "GameRPC", "/f"])
+            .status()
+    };
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err("Could not update the Windows startup registry key".to_string()),
+    }
+}
+
+fn already_running_box() {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+    let text: Vec<u16> = "Game RPC is already running.\n\nLook for its icon in the system tray (click the ^ arrow near the clock), or right-click it > Quit."
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let caption: Vec<u16> = "Game RPC".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            windows::core::PCWSTR(text.as_ptr()),
+            windows::core::PCWSTR(caption.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+/// Simple procedural icon: blurple rounded square + white gamepad-ish pill.
+fn make_icon_rgba(size: u32) -> (Vec<u8>, u32, u32) {
+    let s = size as f32;
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size as i32 {
+        for x in 0..size as i32 {
+            let nx = (x as f32 / s) * 2.0 - 1.0;
+            let ny = (y as f32 / s) * 2.0 - 1.0;
+            // Rounded box SDF (half=0.85, corner radius 0.45)
+            let (bx, by, r) = (0.85f32, 0.85f32, 0.45f32);
+            let qx = nx.abs() - (bx - r);
+            let qy = ny.abs() - (by - r);
+            let d = ((qx.max(0.0)).powi(2) + (qy.max(0.0)).powi(2)).sqrt()
+                + qx.max(qy).min(0.0)
+                - r;
+            if d > 0.0 {
+                continue;
+            }
+            let mut col = [88u8, 101u8, 242u8, 255u8]; // Discord blurple
+            // White gamepad pill
+            let ex = (nx - 0.0) / 0.60;
+            let ey = (ny - 0.06) / 0.40;
+            if ex * ex + ey * ey <= 1.0 {
+                col = [255, 255, 255, 255];
+                // D-pad (left, blurple)
+                let dpad_v = (nx + 0.32).abs() < 0.075 && (ny - 0.06).abs() < 0.19;
+                let dpad_h = (ny - 0.06).abs() < 0.075 && (nx + 0.32).abs() < 0.19;
+                // Buttons (right, blurple)
+                let b1 = (nx - 0.26).powi(2) + (ny + 0.10).powi(2) < 0.075f32.powi(2);
+                let b2 = (nx - 0.42).powi(2) + (ny - 0.06).powi(2) < 0.075f32.powi(2);
+                if dpad_v || dpad_h || b1 || b2 {
+                    col = [88, 101, 242, 255];
+                    let _ = col;
+                }
+            }
+            let i = ((y as u32 * size + x as u32) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&col);
+        }
+    }
+    (px, size, size)
+}
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+/// Actions routed through the UI loop. Show/hide and Quit are handled
+/// directly by the tray thread (viewport commands wake the loop even
+/// while hidden); only Pause needs the App's state, so it comes here.
+#[derive(Clone)]
+enum TrayAction {
+    TogglePause,
+}
+
+struct SteamResult {
+    exe_name: String,
+    url: Option<String>,
+}
+
+struct UploadResult {
+    exe_name: String,
+    url: Option<String>,
+}
+
+enum UpdateEvent {
+    Checked { tag: String, url: String },
+    CheckFailed(String),
+    Downloaded(Result<std::path::PathBuf, String>),
+}
+
+#[derive(Clone)]
+struct Current {
+    exe_name: String,
+    pid: u32,
+    display_name: String,
+    started_secs: i64,
+}
+
+struct App {
+    config: Config,
+    show_settings: bool,
+    app_filter: String,
+    client_id_input: String,
+    show_custom_window: bool,
+    custom_form: config::CustomStatus,
+    custom_active: bool,
+    notice: Option<String>,
+    quit_requested: bool,
+
+    pending: Option<DetectedApp>,
+    pending_title: String,
+    session_ignored: HashSet<String>,
+    resend_at: Option<Instant>,
+    current: Option<Current>,
+    last_shown_exe: Option<String>,
+    blur_since: Option<Instant>,
+    candidate: Option<(String, Instant)>,
+    last_poll: Instant,
+
+    discord_tx: Sender<DiscordCmd>,
+    discord_status: std::sync::Arc<std::sync::Mutex<discord::DiscordStatus>>,
+
+    steam_tx: Sender<SteamResult>,
+    steam_rx: Receiver<SteamResult>,
+    steam_inflight: HashSet<String>,
+    steam_tried_session: HashSet<String>,
+    icon_textures: HashMap<String, egui::TextureHandle>,
+    icon_failed: HashSet<String>,
+    upload_tx: Sender<UploadResult>,
+    upload_rx: Receiver<UploadResult>,
+    upload_inflight: HashSet<String>,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    update_busy: bool,
+    update_status: Option<String>,
+    update_available: Option<(String, String)>,
+
+    tray_rx: Receiver<TrayAction>,
+    window_visible_shared: std::sync::Arc<AtomicBool>,
+    quit_shared: std::sync::Arc<AtomicBool>,
+    tray_pause_item: Option<CheckMenuItem>,
+    tray_pause_sent: bool,
+    _tray_icon: Option<TrayIcon>,
+    _port_guard: Option<TcpListener>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, listener: TcpListener) -> Self {
+        cc.egui_ctx.set_visuals(discord_visuals());
+        let ctx = cc.egui_ctx.clone();
+        let config = config::load();
+        // A stale "paused" from last session is fine to keep; tray reflects it.
+
+        // Discord thread.
+        let (discord_tx, discord_rx) = channel::<DiscordCmd>();
+        let discord_status = std::sync::Arc::new(std::sync::Mutex::new(
+            discord::DiscordStatus::NoClientId,
+        ));
+        let _ = discord::spawn(discord_rx, discord_status.clone());
+        if !config.effective_client_id().is_empty() {
+            let _ = discord_tx.send(DiscordCmd::Connect(
+                config.effective_client_id().to_string(),
+            ));
+        }
+
+        // Steam lookup results.
+        let (steam_tx, steam_rx) = channel::<SteamResult>();
+        // Icon-host upload results.
+        let (upload_tx, upload_rx) = channel::<UploadResult>();
+        // Self-update results.
+        let (update_tx, update_rx) = channel::<UpdateEvent>();
+
+        // Tray event forwarding thread (pokes egui to repaint even when hidden).
+        let (tray_tx, tray_rx) = channel::<TrayAction>();
+        let menu = Menu::new();
+        let show_item = MenuItem::new("Show / Hide window", true, None);
+        let pause_item = CheckMenuItem::new("Pause presence", true, config.paused, None);
+        let quit_item = MenuItem::new("Quit", true, None);
+        let _ = menu.append(&show_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&pause_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&quit_item);
+        let show_id = show_item.id().clone();
+        let pause_id = pause_item.id().clone();
+        let quit_id = quit_item.id().clone();
+
+        let tray_icon = {
+            let (rgba, w, h) = make_icon_rgba(32);
+            match Icon::from_rgba(rgba, w, h) {
+                Ok(icon) => TrayIconBuilder::new()
+                    .with_menu(Box::new(menu))
+                    .with_tooltip("Game RPC — shows your game on Discord")
+                    .with_icon(icon)
+                    .build()
+                    .ok(),
+                Err(_) => None,
+            }
+        };
+
+        let window_visible_shared = std::sync::Arc::new(AtomicBool::new(true));
+        let quit_shared = std::sync::Arc::new(AtomicBool::new(false));
+        {
+            let tx = tray_tx;
+            let wake = ctx.clone();
+            let vis_shared = window_visible_shared.clone();
+            let quit_thread = quit_shared.clone();
+            let discord_tx_thread = discord_tx.clone();
+            std::thread::spawn(move || {
+                tray_log("tray thread started");
+                let mut toggle_window = {
+                    let wake = wake.clone();
+                    let vis = vis_shared.clone();
+                    move || {
+                        tray_log("toggle_window called");
+                        let v = !vis.load(Ordering::SeqCst);
+                        vis.store(v, Ordering::SeqCst);
+                        // Native show/hide first: a hidden egui window may
+                        // never get a paint frame, so queued viewport
+                        // commands alone can deadlock (never applied).
+                        // ShowWindow from this tray-callback thread works
+                        // regardless; the egui command below keeps egui's
+                        // internal viewport state in sync.
+                        unsafe {
+                            use windows::Win32::UI::WindowsAndMessaging::{
+                                FindWindowW, ShowWindow, SW_HIDE, SW_RESTORE,
+                            };
+                            let wide: Vec<u16> = "Game RPC"
+                                .encode_utf16()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            match FindWindowW(None, windows::core::PCWSTR(wide.as_ptr())) {
+                                Ok(hwnd) => {
+                                    if v {
+                                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                                    } else {
+                                        let _ = ShowWindow(hwnd, SW_HIDE);
+                                    }
+                                    tray_log(&format!("native ShowWindow v={v} ok"));
+                                }
+                                Err(e) => tray_log(&format!("FindWindow failed: {e:?}")),
+                            }
+                        }
+                        wake.send_viewport_cmd(ViewportCommand::Visible(v));
+                        if v {
+                            wake.send_viewport_cmd(ViewportCommand::Focus);
+                            let wake_fg = wake.clone();
+                            wake_fg.request_repaint();
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(120));
+                                bring_window_to_front("Game RPC");
+                            });
+                        }
+                        tray_log(&format!("toggle -> visible={v}"));
+                    }
+                };
+                let mut tick = 0u32;
+                loop {
+                    tick = tick.wrapping_add(1);
+                    if tick % 6 == 0 {
+                        // Periodic wake (~540ms) so detection polling can
+                        // continue while the window is hidden to tray.
+                        wake.request_repaint();
+                    }
+                    let mut acted = false;
+                    while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                        if ev.id == show_id {
+                            toggle_window();
+                            acted = true;
+                        } else if ev.id == pause_id {
+                            if tx.send(TrayAction::TogglePause).is_err() {
+                                return;
+                            }
+                            acted = true;
+                        } else if ev.id == quit_id {
+                            tray_log("tray quit clicked");
+                            quit_thread.store(true, Ordering::SeqCst);
+                            let _ = discord_tx_thread.send(DiscordCmd::Shutdown);
+                            wake.send_viewport_cmd(ViewportCommand::Close);
+                            // Native WM_CLOSE as well: close events are
+                            // delivered to the window even while hidden.
+                            unsafe {
+                                use windows::Win32::UI::WindowsAndMessaging::{
+                                    FindWindowW, PostMessageW, WM_CLOSE,
+                                };
+                                let wide: Vec<u16> = "Game RPC"
+                                    .encode_utf16()
+                                    .chain(std::iter::once(0))
+                                    .collect();
+                                if let Ok(hwnd) =
+                                    FindWindowW(None, windows::core::PCWSTR(wide.as_ptr()))
+                                {
+                                    let _ = PostMessageW(
+                                        hwnd,
+                                        WM_CLOSE,
+                                        windows::Win32::Foundation::WPARAM(0),
+                                        windows::Win32::Foundation::LPARAM(0),
+                                    );
+                                }
+                            }
+                            // Backstop: if the egui loop is suspended while
+                            // hidden and never processes the close, exit
+                            // anyway (Discord clears presence on pipe close).
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(250));
+                                tray_log("quit backstop: process::exit(0)");
+                                std::process::exit(0);
+                            });
+                            acted = true;
+                        }
+                    }
+                    while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = ev
+                        {
+                            toggle_window();
+                            acted = true;
+                        }
+                    }
+                    if acted {
+                        wake.request_repaint();
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            });
+        }
+
+        let tray_pause_sent = config.paused;
+        let custom_form_init = config.custom_status.clone().unwrap_or_default();
+        let show_custom_init = std::env::var_os("GAMERPC_OPEN_CUSTOM").is_some();
+        let show_settings_init = config.effective_client_id().is_empty()
+            || std::env::var_os("GAMERPC_OPEN_SETTINGS").is_some();
+
+        Self {
+            client_id_input: config.client_id.clone(),
+            config,
+            show_settings: show_settings_init,
+            app_filter: String::new(),
+            show_custom_window: show_custom_init,
+            custom_form: custom_form_init,
+            custom_active: false,
+            notice: None,
+            quit_requested: false,
+            pending: None,
+            pending_title: String::new(),
+            session_ignored: HashSet::new(),
+            resend_at: None,
+            current: None,
+            last_shown_exe: None,
+            blur_since: None,
+            candidate: None,
+            last_poll: Instant::now(),
+            discord_tx,
+            discord_status,
+            steam_tx,
+            steam_rx,
+            steam_inflight: HashSet::new(),
+            steam_tried_session: HashSet::new(),
+            icon_textures: HashMap::new(),
+            icon_failed: HashSet::new(),
+            upload_tx,
+            upload_rx,
+            upload_inflight: HashSet::new(),
+            update_tx,
+            update_rx,
+            update_busy: false,
+            update_status: None,
+            update_available: None,
+            tray_rx,
+            window_visible_shared,
+            quit_shared,
+            tray_pause_item: Some(pause_item),
+            tray_pause_sent,
+            _tray_icon: tray_icon,
+            _port_guard: Some(listener),
+        }
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = config::save(&self.config) {
+            self.notice = Some(format!("Could not save settings: {e}"));
+        }
+    }
+
+    fn set_window_visible(&mut self, ctx: &Context, visible: bool) {
+        tray_log(&format!("set_window_visible({visible})"));
+        self.window_visible_shared.store(visible, Ordering::SeqCst);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+        if visible {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.config.paused = paused;
+        self.save();
+        if paused {
+            let _ = self.discord_tx.send(DiscordCmd::Clear);
+            self.current = None;
+            self.pending = None;
+            self.candidate = None;
+        } else {
+            self.candidate = None;
+        }
+    }
+
+    fn clear_current(&mut self) {
+        self.current = None;
+        let _ = self.discord_tx.send(DiscordCmd::Clear);
+    }
+
+    fn ensure_entry(&mut self, app: &DetectedApp, mode: Mode) -> usize {
+        if let Some(i) = self
+            .config
+            .apps
+            .iter()
+            .position(|a| a.exe_name.eq_ignore_ascii_case(&app.exe_name))
+        {
+            self.config.apps[i].exe_path = app.exe_path.clone();
+            return i;
+        }
+        self.config.apps.push(AppEntry::new(
+            app.exe_name.clone(),
+            app.exe_path.clone(),
+            detect::default_display_name(&app.title, &app.exe_name),
+            mode,
+        ));
+        self.config.apps.len() - 1
+    }
+
+    fn icon_texture(
+        &mut self,
+        ctx: &Context,
+        exe_name: &str,
+        exe_path: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.icon_textures.get(exe_name) {
+            return Some(t.clone());
+        }
+        if self.icon_failed.contains(exe_name) {
+            return None;
+        }
+        match icon::extract_icon_rgba(exe_path) {
+            Some((rgba, w, h)) if w > 0 && h > 0 => {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    &rgba,
+                );
+                let tex = ctx.load_texture(
+                    format!("exe-icon-{exe_name}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.icon_textures.insert(exe_name.to_string(), tex.clone());
+                Some(tex)
+            }
+            _ => {
+                self.icon_failed.insert(exe_name.to_string());
+                None
+            }
+        }
+    }
+
+    fn spawn_steam(
+        &mut self,
+        exe_name: &str,
+        terms: Vec<String>,
+        appid: Option<String>,
+        exe_path: String,
+        icon_fallback: bool,
+    ) {
+        if self.steam_inflight.contains(exe_name) {
+            return;
+        }
+        self.steam_inflight.insert(exe_name.to_string());
+        let tx = self.steam_tx.clone();
+        let exe = exe_name.to_string();
+        std::thread::spawn(move || {
+            // Exact Steam appid (from the game's own install folder) beats name search.
+            let mut found = appid.as_deref().and_then(steam::fetch_by_appid);
+            if found.is_none() {
+                for term in &terms {
+                    if let Some(u) = steam::fetch_capsule(term) {
+                        found = Some(u);
+                        break;
+                    }
+                }
+            }
+            // Last resort: upload the exe's own icon so Discord can show it.
+            if found.is_none() && icon_fallback && !exe_path.is_empty() {
+                found = icon::extract_best_icon_rgba(&exe_path).and_then(|(rgba, w, h)| {
+                    let png = icon::png_bytes(&rgba, w, h);
+                    let stem: String = exe
+                        .trim_end_matches(".exe")
+                        .chars()
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    upload::upload_image_to_catbox(&png, &format!("{stem}-icon.png"))
+                });
+            }
+            let _ = tx.send(SteamResult {
+                exe_name: exe,
+                url: found,
+            });
+        });
+    }
+
+    fn maybe_fetch_steam(&mut self, exe_name: &str, display_name: &str) {
+        let (needs, exe_path) = self
+            .config
+            .entry(exe_name)
+            .map(|e| (e.large_image().is_none() && !e.steam_ok, e.exe_path.clone()))
+            .unwrap_or((false, String::new()));
+        if needs
+            && !self.steam_tried_session.contains(exe_name)
+            && !self.steam_inflight.contains(exe_name)
+        {
+            self.steam_tried_session.insert(exe_name.to_string());
+            let appid = steam::appid_for_exe(&exe_path);
+            // Long window titles (e.g. a browser tab title) make terrible
+            // Steam search terms and can match the wrong game — search the
+            // exe-derived name first in that case.
+            let stem = detect::humanize_exe_stem(exe_name);
+            let terms = if display_name.chars().count() > 40 {
+                vec![stem, display_name.to_string()]
+            } else {
+                vec![display_name.to_string(), stem]
+            };
+            self.spawn_steam(
+                exe_name,
+                terms,
+                appid,
+                exe_path,
+                self.config.auto_upload_icon,
+            );
+        }
+    }
+
+    fn send_presence(
+        &self,
+        exe_name: &str,
+        fallback_display: &str,
+        large_image: Option<String>,
+        started_secs: i64,
+    ) {
+        let entry = self.config.entry(exe_name);
+        let display = entry
+            .map(|e| e.display_name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_display.to_string());
+        let custom_details = entry
+            .map(|e| e.details_text.trim().to_string())
+            .unwrap_or_default();
+        let custom_state = entry
+            .map(|e| e.state_text.trim().to_string())
+            .unwrap_or_default();
+        let elapsed_on = entry
+            .and_then(|e| e.show_elapsed)
+            .unwrap_or(self.config.show_elapsed);
+        let state_line = if self.config.state_text.trim().is_empty() {
+            "Playing".to_string()
+        } else {
+            self.config.state_text.trim().to_string()
+        };
+        // Default: game name is the big title (activity name override),
+        // custom/global status line underneath. Legacy mode: portal app
+        // name is the title, game in details, status line in state.
+        // Per-app custom Details/State text overrides the defaults.
+        let (name, details, state) = if self.config.use_game_as_title {
+            (
+                Some(display.clone()),
+                Some(if custom_details.is_empty() {
+                    state_line
+                } else {
+                    custom_details
+                }),
+                if custom_state.is_empty() {
+                    None
+                } else {
+                    Some(custom_state)
+                },
+            )
+        } else {
+            (
+                None,
+                Some(if custom_details.is_empty() {
+                    display.clone()
+                } else {
+                    custom_details
+                }),
+                Some(if custom_state.is_empty() {
+                    state_line
+                } else {
+                    custom_state
+                }),
+            )
+        };
+        let _ = self.discord_tx.send(DiscordCmd::Set(PresenceData {
+            kind: discord::PresenceKind::Playing,
+            name,
+            details,
+            state,
+            large_image,
+            large_text: display.clone(),
+            start_secs: if elapsed_on { started_secs } else { 0 },
+        }));
+    }
+
+    fn activate(&mut self, app: &DetectedApp) {
+        let (display, large) = match self.config.entry(&app.exe_name) {
+            Some(e) => (
+                if e.display_name.trim().is_empty() {
+                    detect::default_display_name(&app.title, &app.exe_name)
+                } else {
+                    e.display_name.trim().to_string()
+                },
+                e.large_image(),
+            ),
+            None => (
+                detect::default_display_name(&app.title, &app.exe_name),
+                None,
+            ),
+        };
+        let started = now_secs();
+        self.send_presence(&app.exe_name.clone(), &display, large, started);
+        self.custom_active = false;
+        self.last_shown_exe = Some(app.exe_name.clone());
+        self.current = Some(Current {
+            exe_name: app.exe_name.clone(),
+            pid: app.pid,
+            display_name: display.clone(),
+            started_secs: started,
+        });
+        self.maybe_fetch_steam(&app.exe_name.clone(), &display.clone());
+    }
+
+    fn broadcast_custom(&mut self) {
+        let f = self.custom_form.clone();
+        let title = f.title.trim().to_string();
+        if title.is_empty() {
+            self.notice = Some("Give your custom status a title first.".to_string());
+            return;
+        }
+        let details = {
+            let t = f.details.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        let state = {
+            let t = f.state.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        };
+        let started = now_secs();
+        let _ = self.discord_tx.send(DiscordCmd::Set(PresenceData {
+            kind: discord::PresenceKind::from_str(&f.kind),
+            name: Some(title.clone()),
+            details,
+            state,
+            large_image: if f.image_url.trim().is_empty() {
+                None
+            } else {
+                Some(config::proxied_image_url(f.image_url.trim()))
+            },
+            large_text: title.clone(),
+            start_secs: if f.show_elapsed { started } else { 0 },
+        }));
+        self.custom_active = true;
+        self.config.custom_status = Some(f);
+        self.save();
+        self.notice = Some("Custom status is live on Discord.".to_string());
+    }
+
+    fn stop_custom(&mut self) {
+        if !self.custom_active {
+            return;
+        }
+        self.custom_active = false;
+        let _ = self.discord_tx.send(DiscordCmd::Clear);
+        self.notice = Some("Custom status stopped.".to_string());
+    }
+
+    fn resend_current(&mut self) {
+        if let Some(mut cur) = self.current.clone() {
+            // Always resolve the name/asset from the saved entry so renaming
+            // a game in My Apps (or changing its image) updates Discord live,
+            // instead of re-sending the name cached at activation time.
+            let (name, large) = match self.config.entry(&cur.exe_name) {
+                Some(e) => (
+                    if e.display_name.trim().is_empty() {
+                        cur.display_name.clone()
+                    } else {
+                        e.display_name.trim().to_string()
+                    },
+                    e.large_image(),
+                ),
+                None => (cur.display_name.clone(), None),
+            };
+            cur.display_name = name.clone();
+            self.current = Some(cur.clone());
+            self.send_presence(&cur.exe_name.clone(), &name, large, cur.started_secs);
+        }
+    }
+
+    fn spawn_image_upload(&mut self, exe_name: &str, bytes: Vec<u8>, filename: String) {
+        if self.upload_inflight.contains(exe_name) {
+            return;
+        }
+        self.upload_inflight.insert(exe_name.to_string());
+        let tx = self.upload_tx.clone();
+        let exe = exe_name.to_string();
+        std::thread::spawn(move || {
+            let url = upload::upload_image_to_catbox(&bytes, &filename);
+            let _ = tx.send(UploadResult {
+                exe_name: exe,
+                url,
+            });
+        });
+    }
+
+    fn spawn_icon_upload(&mut self, exe_name: &str, exe_path: &str, filename: &str) {
+        if self.upload_inflight.contains(exe_name) {
+            return;
+        }
+        self.upload_inflight.insert(exe_name.to_string());
+        let tx = self.upload_tx.clone();
+        let exe = exe_name.to_string();
+        let path = exe_path.to_string();
+        let fname = filename.to_string();
+        std::thread::spawn(move || {
+            let url = icon::extract_best_icon_rgba(&path).and_then(|(rgba, w, h)| {
+                let png = icon::png_bytes(&rgba, w, h);
+                upload::upload_image_to_catbox(&png, &fname)
+            });
+            let _ = tx.send(UploadResult {
+                exe_name: exe,
+                url,
+            });
+        });
+    }
+
+    fn check_for_updates(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = Some("Checking GitHub…".to_string());
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let ev = match update::fetch_latest() {
+                Ok(latest) => UpdateEvent::Checked {
+                    tag: latest.tag,
+                    url: latest.asset_url,
+                },
+                Err(e) => UpdateEvent::CheckFailed(e),
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    fn download_update(&mut self, url: String) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = Some("Downloading update…".to_string());
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let dest = std::env::temp_dir()
+                .join(format!("GameRPC-update-{}.exe", now_secs()));
+            let res = update::download_asset(&url, &dest).map(|()| dest);
+            let _ = tx.send(UpdateEvent::Downloaded(res));
+        });
+    }
+
+    fn install_update(&self, downloaded: &std::path::Path) -> ! {
+        let current = std::env::current_exe().unwrap_or_default();
+        // Windows cannot overwrite a running exe: wait for this process
+        // to exit, copy over, then relaunch.
+        let script = format!(
+            "ping -n 3 127.0.0.1 >nul & copy /Y \"{}\" \"{}\" >nul & start \"\" \"{}\"",
+            downloaded.display(),
+            current.display(),
+            current.display()
+        );
+        let _ = Command::new("cmd").args(["/C", &script]).spawn();
+        let _ = self.discord_tx.send(DiscordCmd::Shutdown);
+        tray_log("update installed; exiting for replacement script");
+        std::process::exit(0);
+    }
+
+    fn drain_updates(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.update_rx.try_recv() {
+            events.push(ev);
+        }
+        for ev in events {
+            match ev {
+                UpdateEvent::Checked { tag, url } => {
+                    self.update_busy = false;
+                    if update::is_newer(&tag, update::APP_VERSION) {
+                        self.update_status =
+                            Some(format!("Update {tag} is available."));
+                        self.update_available = Some((tag, url));
+                    } else {
+                        self.update_available = None;
+                        self.update_status = Some(format!(
+                            "You're up to date (v{}).",
+                            update::APP_VERSION
+                        ));
+                    }
+                }
+                UpdateEvent::CheckFailed(e) => {
+                    self.update_busy = false;
+                    self.update_status = Some(format!("Update check failed: {e}"));
+                }
+                UpdateEvent::Downloaded(Ok(path)) => {
+                    self.install_update(&path);
+                }
+                UpdateEvent::Downloaded(Err(e)) => {
+                    self.update_busy = false;
+                    self.update_status = Some(format!("Download failed: {e}"));
+                }
+            }
+        }
+    }
+
+    fn drain_uploads(&mut self) {
+        let mut results = Vec::new();
+        while let Ok(r) = self.upload_rx.try_recv() {
+            results.push(r);
+        }
+        for r in results {
+            self.upload_inflight.remove(&r.exe_name);
+            match r.url {
+                Some(url) => {
+                    let mut applied = false;
+                    if let Some(e) = self.config.entry_mut(&r.exe_name) {
+                        e.image_url = url.clone();
+                        applied = true;
+                    } else if r.exe_name == "__custom_status__" {
+                        self.custom_form.image_url = url.clone();
+                        applied = true;
+                    }
+                    if applied {
+                        self.save();
+                        let is_current = self
+                            .current
+                            .as_ref()
+                            .map(|c| c.exe_name.eq_ignore_ascii_case(&r.exe_name))
+                            .unwrap_or(false);
+                        if is_current {
+                            self.resend_current();
+                            self.resend_at = Some(Instant::now() + Duration::from_secs(20));
+                        }
+                        self.notice = Some(format!(
+                            "Uploaded {} icon to catbox.moe and set it as the Discord thumbnail: {url} (if that link ever dies, use Export icon PNG / Steam art instead)",
+                            r.exe_name
+                        ));
+                    }
+                }
+                None => {
+                    self.notice = Some(format!(
+                        "Icon upload failed for {} (host or network). Try Export icon PNG + portal upload instead.",
+                        r.exe_name
+                    ));
+                }
+            }
+        }
+    }
+
+    fn drain_steam(&mut self) {
+        let mut results = Vec::new();
+        while let Ok(r) = self.steam_rx.try_recv() {
+            results.push(r);
+        }
+        for r in results {
+            self.steam_inflight.remove(&r.exe_name);
+            if let Some(url) = r.url {
+                let is_icon_upload = url.contains("files.catbox.moe");
+                let mut changed = false;
+                if let Some(e) = self.config.entry_mut(&r.exe_name) {
+                    if e.image_url.trim().is_empty() {
+                        e.image_url = url;
+                        e.steam_ok = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.save();
+                    let is_current = self
+                        .current
+                        .as_ref()
+                        .map(|c| c.exe_name.eq_ignore_ascii_case(&r.exe_name))
+                        .unwrap_or(false);
+                    if is_current {
+                        self.resend_current();
+                        self.resend_at = Some(Instant::now() + Duration::from_secs(20));
+                    }
+                    if is_icon_upload {
+                        self.notice = Some(format!(
+                            "No Steam art for {} — uploaded its exe icon to catbox.moe and set it as the Discord thumbnail.",
+                            r.exe_name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_foreground(&mut self, ctx: &Context) {
+        // Drop a pending prompt whose app has closed.
+        if let Some(p) = &self.pending {
+            if !detect::process_alive(p.pid) {
+                self.pending = None;
+            }
+        }
+        // Clear presence when the shown game exits. Multi-process
+        // launchers churn PIDs: if another process with the same exe
+        // is alive, follow it and keep the presence (and elapsed time).
+        if let Some(cur) = self.current.clone() {
+            if !detect::process_alive(cur.pid) {
+                if let Some(new_pid) = detect::find_pid_by_exe_name(&cur.exe_name) {
+                    if let Some(c) = self.current.as_mut() {
+                        c.pid = new_pid;
+                    }
+                } else {
+                    self.clear_current();
+                    self.candidate = None;
+                }
+            }
+        }
+        if self.config.paused {
+            return;
+        }
+        // A live custom status takes precedence over game detection.
+        if self.custom_active {
+            return;
+        }
+        // Optional: clear the status shortly after the shown app loses
+        // focus (our own window doesn't count as losing focus).
+        if self.config.auto_clear_on_blur {
+            if let Some(cur) = self.current.clone() {
+                let fg_exe = detect::foreground_app().map(|a| a.exe_name);
+                let blurred = match &fg_exe {
+                    Some(e) => !e.eq_ignore_ascii_case(&cur.exe_name),
+                    None => !detect::foreground_is_own_window(),
+                };
+                if blurred {
+                    let now = Instant::now();
+                    let should_clear = match self.blur_since {
+                        Some(t) => now.duration_since(t) >= Duration::from_millis(2400),
+                        None => {
+                            self.blur_since = Some(now);
+                            false
+                        }
+                    };
+                    if should_clear {
+                        self.blur_since = None;
+                        self.clear_current();
+                    }
+                } else {
+                    self.blur_since = None;
+                }
+            }
+        }
+        // Resume: if nothing is showing but the last shown (always-allowed)
+        // app is running again — e.g. after untick→retick, pause→unpause,
+        // or a PID churn while another window was focused — show it again
+        // without waiting for it to be focused.
+        if self.current.is_none()
+            && self.pending.is_none()
+            && !self.config.auto_clear_on_blur
+        {
+            if let Some(exe) = self.last_shown_exe.clone() {
+                let (allowed, exe_path) = self
+                    .config
+                    .entry(&exe)
+                    .map(|e| (e.mode == Mode::Allowed, e.exe_path.clone()))
+                    .unwrap_or((false, String::new()));
+                if allowed {
+                    if let Some(pid) = detect::find_pid_by_exe_name(&exe) {
+                        let app = DetectedApp {
+                            pid,
+                            exe_name: exe,
+                            exe_path,
+                            title: String::new(),
+                        };
+                        self.activate(&app);
+                    } else {
+                        self.last_shown_exe = None;
+                    }
+                }
+            }
+        }
+        // Startup recovery: if exactly one ticked-on app is currently
+        // running, show it right away (no need to focus it first).
+        if self.current.is_none()
+            && self.last_shown_exe.is_none()
+            && self.pending.is_none()
+            && !self.config.auto_clear_on_blur
+        {
+            let mut found: Option<DetectedApp> = None;
+            let mut count = 0usize;
+            for e in &self.config.apps {
+                if e.mode == Mode::Allowed {
+                    if let Some(pid) = detect::find_pid_by_exe_name(&e.exe_name) {
+                        count += 1;
+                        found = Some(DetectedApp {
+                            pid,
+                            exe_name: e.exe_name.clone(),
+                            exe_path: e.exe_path.clone(),
+                            title: String::new(),
+                        });
+                    }
+                }
+            }
+            if count == 1 {
+                if let Some(app) = found {
+                    self.activate(&app);
+                }
+            }
+        }
+        // Optional: broadcast a ticked-on app that is merely running,
+        // even if it never had focus this session.
+        if self.config.broadcast_running_games
+            && self.current.is_none()
+            && self.pending.is_none()
+            && !self.config.auto_clear_on_blur
+        {
+            let mut candidate: Option<DetectedApp> = None;
+            for e in &self.config.apps {
+                if e.mode == Mode::Allowed {
+                    if let Some(pid) = detect::find_pid_by_exe_name(&e.exe_name) {
+                        candidate = Some(DetectedApp {
+                            pid,
+                            exe_name: e.exe_name.clone(),
+                            exe_path: e.exe_path.clone(),
+                            title: String::new(),
+                        });
+                        break;
+                    }
+                }
+            }
+            if let Some(app) = candidate {
+                self.activate(&app);
+            }
+        }
+        let app = match detect::foreground_app() {
+            Some(a) => a,
+            None => {
+                self.candidate = None;
+                return;
+            }
+        };
+        // Our own allow/block decisions take priority; otherwise ignore system shells.
+        let entry_mode = self.config.entry(&app.exe_name).map(|e| e.mode);
+        if entry_mode.is_none() && detect::is_system_ignored(&app.exe_name) {
+            self.candidate = None;
+            return;
+        }
+        // Smart auto-ignore (browsers/terminals/utilities) unless the user
+        // enabled detection for them or manually added this exe.
+        let manually_added = self
+            .config
+            .entry(&app.exe_name)
+            .map(|e| e.manual)
+            .unwrap_or(false);
+        if !self.config.detect_browsers_utilities
+            && detect::is_smart_ignored(&app.exe_name)
+            && !manually_added
+        {
+            self.candidate = None;
+            return;
+        }
+        // Debounce: must stay in front ~1.8s before we react (alt-tab flicker).
+        let now = Instant::now();
+        match &self.candidate {
+            Some((name, t)) if *name == app.exe_name => {
+                if now.duration_since(*t) < Duration::from_millis(1800) {
+                    return;
+                }
+            }
+            _ => {
+                self.candidate = Some((app.exe_name.clone(), now));
+                return;
+            }
+        }
+        if self
+            .current
+            .as_ref()
+            .map(|c| c.exe_name.eq_ignore_ascii_case(&app.exe_name))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        match entry_mode {
+            Some(Mode::Blocked) => {}
+            Some(Mode::Allowed) => self.activate(&app),
+            Some(Mode::Ask) | None => {
+                if self.session_ignored.contains(&app.exe_name) {
+                    return;
+                }
+                if self.config.ask_before_show {
+                    let already = self
+                        .pending
+                        .as_ref()
+                        .map(|p| p.exe_name.eq_ignore_ascii_case(&app.exe_name))
+                        .unwrap_or(false);
+                    if !already {
+                        self.pending_title =
+                            detect::default_display_name(&app.title, &app.exe_name);
+                        self.pending = Some(app.clone());
+                        self.set_window_visible(ctx, true);
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(350));
+                            bring_window_to_front("Game RPC");
+                        });
+                    }
+                } else {
+                    self.ensure_entry(&app, Mode::Allowed);
+                    self.save();
+                    self.activate(&app);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Tray actions routed through the UI loop (Pause only; Show/Hide
+        // and Quit are handled directly by the tray thread).
+        while let Ok(TrayAction::TogglePause) = self.tray_rx.try_recv() {
+            let v = !self.config.paused;
+            self.set_paused(v);
+        }
+        // Close button hides to tray (unless that setting is off, or
+        // quitting via the tray menu).
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quit_requested
+            && !self.quit_shared.load(Ordering::SeqCst)
+        {
+            if self.config.minimize_to_tray {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.set_window_visible(ctx, false);
+            } else {
+                self.quit_requested = true;
+                let _ = self.discord_tx.send(DiscordCmd::Shutdown);
+            }
+        }
+
+        self.drain_steam();
+        self.drain_uploads();
+        self.drain_updates();
+
+        // Discord's image proxy sometimes needs a second SET_ACTIVITY push
+        // after a newly applied thumbnail URL before the card renders it.
+        if let Some(t) = self.resend_at {
+            if Instant::now() >= t {
+                self.resend_at = None;
+                self.resend_current();
+            }
+        }
+
+        if self.last_poll.elapsed() >= Duration::from_millis(1200) {
+            self.last_poll = Instant::now();
+            self.poll_foreground(ctx);
+        }
+
+        if let Some(item) = &self.tray_pause_item {
+            if self.tray_pause_sent != self.config.paused {
+                item.set_checked(self.config.paused);
+                self.tray_pause_sent = self.config.paused;
+            }
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(400));
+        self.ui(ctx);
+    }
+}
+
+impl App {
+    fn ui(&mut self, ctx: &Context) {
+        // Footer bar as a proper bottom panel: space is reserved for it
+        // first, so it can never be squeezed/clipped by the scroll area.
+        egui::TopBottomPanel::bottom("footer")
+            .frame(
+                egui::Frame::default()
+                    .fill(col(0x11, 0x12, 0x14))
+                    .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let active_rules = self
+                        .config
+                        .apps
+                        .iter()
+                        .filter(|a| a.mode == Mode::Allowed)
+                        .count();
+                    let autodetect = if self.config.paused {
+                        "Auto-detect paused"
+                    } else {
+                        "Auto-detect enabled"
+                    };
+                    let footer_text = if ui.available_width() < 400.0 {
+                        format!("Tray running • {active_rules} active rules")
+                    } else {
+                        format!("Tray running • {autodetect} • {active_rules} active rules")
+                    };
+                    ui.label(RichText::new(footer_text).weak().size(11.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("⚙").on_hover_text("Settings").clicked() {
+                            self.show_settings = !self.show_settings;
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Header: title/subtitle left, connection pill right.
+            let status = self
+                .discord_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(discord::DiscordStatus::NoClientId);
+            let (_, ok) = discord::status_text(&status);
+            let (pill_text, pill_color) = if self.config.paused {
+                ("Paused", col(0x8e, 0x92, 0x97))
+            } else if ok {
+                ("Connected to Discord", col(0x23, 0xa5, 0x5a))
+            } else if self.config.effective_client_id().is_empty() {
+                ("Setup needed", col(0xda, 0x37, 0x3c))
+            } else {
+                ("Discord not open", col(0xfa, 0xa8, 0x1f))
+            };
+            ui.horizontal(|ui| {
+                let narrow_header = ui.available_width() < 470.0;
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Game RPC").strong().size(22.0));
+                    ui.label(
+                        RichText::new(if narrow_header {
+                            "Broadcasting your PC games"
+                        } else {
+                            "Automatically detecting and broadcasting games running on your PC"
+                        })
+                        .weak()
+                        .size(12.0),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pill_frame(col(0x2b, 0x2d, 0x31)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.5, pill_color);
+                            ui.label(RichText::new(pill_text).size(12.0));
+                        });
+                    });
+                });
+            });
+            ui.add_space(6.0);
+
+            if self.config.effective_client_id().is_empty() {
+                card_frame().show(ui, |ui| {
+                    ui.label(RichText::new("Setup needed: add an Application ID in Settings.").strong());
+                    if ui.button("Settings").clicked() {
+                        self.show_settings = true;
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
+            // Currently showing + Custom Status entry point.
+            ui.horizontal(|ui| {
+                if self.custom_active {
+                    ui.label(
+                        RichText::new(format!(
+                            "Custom status: {}",
+                            self.custom_form.title.trim()
+                        ))
+                        .strong(),
+                    );
+                } else if let Some(cur) = &self.current {
+                    ui.label(RichText::new(format!("Showing: {}", cur.display_name)).strong());
+                    if self.config.show_elapsed {
+                        ui.label(RichText::new(format!("({})", format_elapsed(cur.started_secs))).weak());
+                    }
+                } else if !self.config.paused {
+                    ui.label(RichText::new("Nothing showing yet — focus a game or app.").weak());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Custom Status").clicked() {
+                        self.show_custom_window = true;
+                    }
+                });
+            });
+
+            if let Some(n) = self.notice.clone() {
+                let mut dismiss = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&n).color(egui::Color32::from_rgb(230, 170, 60)));
+                    if ui.button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+                if dismiss {
+                    self.notice = None;
+                }
+            }
+
+            ui.separator();
+
+            // Pending "ask before showing" prompt.
+            if let Some(p) = self.pending.clone() {
+                let p_icon = self.icon_texture(ctx, &p.exe_name.clone(), &p.exe_path.clone());
+                card_frame().show(ui, |ui| {
+                    pill_frame(col(0x3d, 0x2f, 0x14)).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("New App Detected")
+                                .color(col(0xcf, 0x9a, 0x44))
+                                .size(12.0),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = &p_icon {
+                            ui.add(egui::Image::from_texture(egui::load::SizedTexture { id: tex.id(), size: tex.size_vec2() }).fit_to_exact_size(egui::vec2(44.0, 44.0)));
+                        }
+                        ui.vertical(|ui| {
+                            let title_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.pending_title)
+                                    .desired_width(300.0)
+                                    .font(egui::FontId::proportional(16.0))
+                                    .hint_text("Discord status title"),
+                            );
+                            title_resp.on_hover_text("Discord status title — rename it here");
+                            ui.label(RichText::new(format!("{} • Running", p.exe_name)).weak().size(12.0));
+                        });
+                    });
+                    let meta = if p.title.is_empty() {
+                        truncate(&p.exe_path, 72)
+                    } else {
+                        format!("{} • {}", truncate(&p.title, 38), truncate(&p.exe_path, 42))
+                    };
+                    ui.label(RichText::new(meta).weak().size(11.0));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Always Allow").color(egui::Color32::WHITE),
+                                )
+                                .fill(col(0x58, 0x65, 0xf2)),
+                            )
+                            .clicked()
+                        {
+                            let i = self.ensure_entry(&p, Mode::Allowed);
+                            let t = self.pending_title.trim().to_string();
+                            if !t.is_empty() {
+                                self.config.apps[i].display_name = t;
+                            }
+                            self.config.apps[i].mode = Mode::Allowed;
+                            self.config.apps[i].manual = true;
+                            self.save();
+                            self.pending = None;
+                            self.pending_title.clear();
+                            self.activate(&p);
+                        }
+                        if ui.button("Show This Session").clicked() {
+                            let i = self.ensure_entry(&p, Mode::Ask);
+                            let t = self.pending_title.trim().to_string();
+                            if !t.is_empty() {
+                                self.config.apps[i].display_name = t;
+                                self.save();
+                            }
+                            self.pending = None;
+                            self.pending_title.clear();
+                            self.activate(&p);
+                        }
+                        if ui.button("Ignore Once").clicked() {
+                            // Still list it (off / Ask) so the user can
+                            // turn it on later from the Managed list.
+                            self.ensure_entry(&p, Mode::Ask);
+                            self.save();
+                            self.session_ignored.insert(p.exe_name.clone());
+                            self.pending = None;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Block").color(egui::Color32::WHITE),
+                                )
+                                .fill(col(0xda, 0x37, 0x3c)),
+                            )
+                            .clicked()
+                        {
+                            let i = self.ensure_entry(&p, Mode::Blocked);
+                            self.config.apps[i].mode = Mode::Blocked;
+                            self.save();
+                            self.pending = None;
+                        }
+                    });
+                });
+                ui.separator();
+            }
+
+            // Main screen: the app list. Settings live below it.
+            self.apps_tab(ui);
+            ui.separator();
+
+            // Settings window (footer gear / warning banner toggles it).
+            if self.show_settings {
+                let mut open = self.show_settings;
+                let viewport_w = ctx
+                    .input(|i| i.viewport().inner_rect.map(|r| r.width()))
+                    .unwrap_or(440.0);
+                let win_w = (viewport_w - 24.0).clamp(280.0, 440.0);
+                egui::Window::new("Settings")
+                    .open(&mut open)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .default_size([win_w, 520.0])
+                    .resizable(true)
+                    .collapsible(false)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            self.settings_tab(ui);
+                        });
+                    });
+                self.show_settings = open;
+            }
+
+            // Custom Status window (button in the status row opens it).
+            if self.show_custom_window {
+                let was_open = self.show_custom_window;
+                let mut open = self.show_custom_window;
+                let viewport_w = ctx
+                    .input(|i| i.viewport().inner_rect.map(|r| r.width()))
+                    .unwrap_or(440.0);
+                let win_w = (viewport_w - 24.0).clamp(280.0, 440.0);
+                egui::Window::new("Custom Status")
+                    .open(&mut open)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .default_size([win_w, 480.0])
+                    .resizable(true)
+                    .collapsible(false)
+                    .show(ctx, |ui| {
+                        self.custom_status_window(ui);
+                    });
+                self.show_custom_window = open;
+                if was_open && !open {
+                    self.config.custom_status = Some(self.custom_form.clone());
+                    self.save();
+                }
+            }
+        });
+    }
+
+    fn apps_tab(&mut self, ui: &mut egui::Ui) {
+        let mut add_clicked = false;
+        if ui.available_width() > 520.0 {
+            // Wide layout: heading + counter left, Add/Search right-aligned.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Managed Apps & Games").strong().size(16.0));
+                pill_frame(col(0x31, 0x33, 0x38)).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} saved", self.config.apps.len()))
+                            .weak()
+                            .size(11.0),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.app_filter)
+                            .desired_width(130.0)
+                            .hint_text("Search"),
+                    );
+                    if ui.button("+ Add .exe manually…").clicked() {
+                        add_clicked = true;
+                    }
+                });
+            });
+        } else {
+            // Narrow layout: heading row, then Add/Search on their own
+            // wrapping row so they stay visible instead of clipping off.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Managed Apps & Games").strong().size(16.0));
+                pill_frame(col(0x31, 0x33, 0x38)).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} saved", self.config.apps.len()))
+                            .weak()
+                            .size(11.0),
+                    );
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("+ Add .exe manually…").clicked() {
+                    add_clicked = true;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.app_filter)
+                        .desired_width(160.0)
+                        .hint_text("Search"),
+                );
+            });
+        }
+        if add_clicked {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Executable", &["exe"])
+                .pick_file()
+            {
+                let exe_name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if self.config.entry(&exe_name).is_some() {
+                    self.notice = Some(format!("{exe_name} is already in your list."));
+                } else {
+                    let fake = DetectedApp {
+                        pid: 0,
+                        exe_name: exe_name.clone(),
+                        exe_path: path.display().to_string(),
+                        title: String::new(),
+                    };
+                    let idx = self.ensure_entry(&fake, Mode::Ask);
+                    self.config.apps[idx].manual = true;
+                    self.save();
+                    self.notice = Some(format!("Added {exe_name} — tick “Show on Discord” to publish it."));
+                }
+            }
+        }
+        ui.add_space(4.0);
+
+        if self.config.apps.is_empty() {
+            ui.label("No apps yet. Play something — or add an .exe above — and you'll be asked before anything is shown.");
+            return;
+        }
+
+        let mut fetch_exe: Option<String> = None;
+        let mut fetch_term: Option<String> = None;
+        let mut remove_idx: Option<usize> = None;
+        let mut export_idx: Option<usize> = None;
+        let mut upload_idx: Option<usize> = None;
+        let mut file_upload_idx: Option<usize> = None;
+        let mut changed = false;
+
+        // Pre-load exe icons (extracted locally) so rows can show them.
+        let ui_ctx = ui.ctx().clone();
+        let entries_snapshot: Vec<(String, String)> = self
+            .config
+            .apps
+            .iter()
+            .map(|e| (e.exe_name.clone(), e.exe_path.clone()))
+            .collect();
+        let mut row_icons: Vec<Option<egui::TextureHandle>> = Vec::new();
+        for (n, p) in &entries_snapshot {
+            row_icons.push(self.icon_texture(&ui_ctx, n, p));
+        }
+        let filter_q = self.app_filter.trim().to_lowercase();
+        let global_elapsed = self.config.show_elapsed;
+        let mut any_visible = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for i in 0..self.config.apps.len() {
+                let mut want_fetch = false;
+                let mut want_remove = false;
+                let mut want_export = false;
+                let mut want_upload = false;
+                let mut want_file_upload = false;
+                if !filter_q.is_empty() {
+                    let e = &self.config.apps[i];
+                    let hit = e.display_name.to_lowercase().contains(&filter_q)
+                        || e.exe_name.to_lowercase().contains(&filter_q)
+                        || e.exe_path.to_lowercase().contains(&filter_q);
+                    if !hit {
+                        continue;
+                    }
+                }
+                any_visible = true;
+                {
+                    let is_live = self
+                        .current
+                        .as_ref()
+                        .map(|c| c.exe_name.eq_ignore_ascii_case(&entries_snapshot[i].0))
+                        .unwrap_or(false);
+                    let entry = &mut self.config.apps[i];
+                    card_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(Some(tex)) = row_icons.get(i) {
+                                ui.add(egui::Image::from_texture(egui::load::SizedTexture { id: tex.id(), size: tex.size_vec2() }).fit_to_exact_size(egui::vec2(32.0, 32.0)));
+                            }
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let title_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut entry.display_name)
+                                            .desired_width(175.0)
+                                            .font(egui::FontId::proportional(15.0))
+                                            .hint_text("Title"),
+                                    );
+                                    let title_changed = title_resp.changed();
+                                    title_resp.on_hover_text(format!("{}\n{}", entry.exe_name, entry.exe_path));
+                                    if title_changed {
+                                        changed = true;
+                                    }
+                                    if is_live {
+                                        pill_frame(egui::Color32::from_rgba_premultiplied(35, 165, 90, 45)).show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("Broadcasting")
+                                                    .color(col(0x23, 0xa5, 0x5a))
+                                                    .strong()
+                                                    .size(11.0),
+                                            );
+                                        });
+                                    }
+                                });
+                                ui.label(RichText::new(&entry.exe_name).weak().size(11.0));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("×")).on_hover_text("Remove app").clicked() {
+                                    want_remove = true;
+                                }
+                                let mut show = entry.mode == Mode::Allowed;
+                                if toggle_switch(ui, &mut show).clicked() {
+                                    entry.mode = if show { Mode::Allowed } else { Mode::Blocked };
+                                    if show {
+                                        // Turning a smart-ignored app on manually
+                                        // exempts it from the auto-ignore list.
+                                        entry.manual = true;
+                                    }
+                                    changed = true;
+                                }
+                            });
+                        });
+                        let img_label = if entry.image_url.trim().is_empty()
+                            && entry.asset_key.trim().is_empty()
+                        {
+                            "Status details"
+                        } else {
+                            "Status details •"
+                        };
+                        egui::CollapsingHeader::new(img_label)
+                            .id_salt(format!("app-image-{}", entry.exe_name))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Details:");
+                                    if ui
+                                        .add(egui::TextEdit::singleline(&mut entry.details_text).desired_width(240.0).hint_text("Custom details line (optional)"))
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("State:");
+                                    if ui
+                                        .add(egui::TextEdit::singleline(&mut entry.state_text).desired_width(240.0).hint_text("Custom state line (optional)"))
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                                let mut elapsed_on =
+                                    entry.show_elapsed.unwrap_or(global_elapsed);
+                                if ui.checkbox(&mut elapsed_on, "Show elapsed time").changed() {
+                                    entry.show_elapsed = Some(elapsed_on);
+                                    changed = true;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Image URL:");
+                                    if ui
+                                        .add(egui::TextEdit::singleline(&mut entry.image_url).desired_width(240.0).hint_text("https://…jpg"))
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui.button("Steam ↻").clicked() {
+                                        want_fetch = true;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Asset key:");
+                                    if ui
+                                        .add(egui::TextEdit::singleline(&mut entry.asset_key).desired_width(140.0).hint_text("portal art key"))
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Export icon PNG").clicked() {
+                                        want_export = true;
+                                    }
+                                    if ui.button("Upload icon online").clicked() {
+                                        want_upload = true;
+                                    }
+                                    if ui.button("Upload image file…").clicked() {
+                                        want_file_upload = true;
+                                    }
+                                });
+                            });
+                    });
+                }
+                if want_fetch {
+                    fetch_exe =
+                        Some(self.config.apps[i].exe_name.clone());
+                    fetch_term = Some(
+                        if self.config.apps[i].display_name.trim().is_empty() {
+                            detect::humanize_exe_stem(&self.config.apps[i].exe_name)
+                        } else {
+                            self.config.apps[i].display_name.clone()
+                        },
+                    );
+                }
+                if want_remove {
+                    remove_idx = Some(i);
+                }
+                if want_export {
+                    export_idx = Some(i);
+                }
+                if want_upload {
+                    upload_idx = Some(i);
+                }
+                if want_file_upload {
+                    file_upload_idx = Some(i);
+                }
+                ui.add_space(4.0);
+            }
+        });
+
+        if !self.config.apps.is_empty() && !any_visible {
+            ui.label(RichText::new("No apps match your search.").weak());
+        }
+        if let Some(i) = remove_idx {
+            let name = self.config.apps[i].exe_name.clone();
+            self.config.apps.remove(i);
+            self.session_ignored.remove(&name);
+            self.save();
+        }
+        if let Some(i) = export_idx {
+            if i < self.config.apps.len() {
+                let (exe_name, exe_path) = (
+                    self.config.apps[i].exe_name.clone(),
+                    self.config.apps[i].exe_path.clone(),
+                );
+                match icon::extract_best_icon_rgba(&exe_path) {
+                    Some((rgba, w, h)) => {
+                        let stem: String = exe_name
+                            .trim_end_matches(".exe")
+                            .chars()
+                            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                            .collect();
+                        let dest = config::config_path()
+                            .parent()
+                            .map(|p| p.join("icons").join(format!("{stem}.png")))
+                            .unwrap_or_else(|| std::path::PathBuf::from(format!("{stem}.png")));
+                        match icon::write_png(&dest, &rgba, w, h) {
+                            Ok(()) => {
+                                self.notice = Some(format!(
+                                    "Exported {exe_name} icon ({w}×{h}) to {} — upload it in the Developer Portal (Rich Presence → Art Assets), note its lowercase key, and type that key in this app's Asset key field.",
+                                    dest.display()
+                                ));
+                            }
+                            Err(e) => {
+                                self.notice = Some(format!("Could not export icon: {e}"));
+                            }
+                        }
+                    }
+                    None => {
+                        self.notice = Some(format!("No icon could be extracted from {exe_path}"));
+                    }
+                }
+            }
+        }
+        if let Some(i) = upload_idx {
+            if i < self.config.apps.len() {
+                let (exe_name, exe_path) = (
+                    self.config.apps[i].exe_name.clone(),
+                    self.config.apps[i].exe_path.clone(),
+                );
+                if self.upload_inflight.contains(&exe_name) {
+                    self.notice = Some(format!("{exe_name} icon upload already in progress…"));
+                } else {
+                    let stem: String = exe_name
+                        .trim_end_matches(".exe")
+                        .chars()
+                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .collect();
+                    let filename = format!("{stem}-icon.png");
+                    self.spawn_icon_upload(&exe_name, &exe_path, &filename);
+                    self.notice = Some(format!(
+                        "Uploading {exe_name} icon to catbox.moe (anonymous host)…"
+                    ));
+                }
+            }
+        }
+        if let Some(i) = file_upload_idx {
+            if i < self.config.apps.len() {
+                let exe_name = self.config.apps[i].exe_name.clone();
+                if self.upload_inflight.contains(&exe_name) {
+                    self.notice =
+                        Some(format!("{exe_name} upload already in progress…"));
+                } else if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png", "jpg", "jpeg", "webp", "gif"])
+                    .pick_file()
+                {
+                    match std::fs::read(&path) {
+                        Ok(bytes) if bytes.len() <= 25 * 1024 * 1024 => {
+                            let filename = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "image.png".to_string());
+                            self.spawn_image_upload(&exe_name, bytes, filename);
+                            self.notice = Some(format!(
+                                "Uploading chosen image for {exe_name} to catbox.moe…"
+                            ));
+                        }
+                        Ok(_) => {
+                            self.notice =
+                                Some("Image is too large (max 25 MB).".to_string());
+                        }
+                        Err(e) => {
+                            self.notice =
+                                Some(format!("Could not read image file: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.save();
+            // Live show/hide: if the currently shown app was unticked,
+            // clear it from Discord right away; otherwise refresh
+            // (covers renames, image changes, ticking on).
+            if let Some(cur) = self.current.clone() {
+                let mode_now = self.config.entry(&cur.exe_name).map(|e| e.mode);
+                match mode_now {
+                    Some(Mode::Blocked) => self.clear_current(),
+                    _ => self.resend_current(),
+                }
+            }
+        }
+        if let (Some(exe), Some(term)) = (fetch_exe, fetch_term) {
+            self.steam_tried_session.remove(&exe);
+            self.steam_inflight.remove(&exe);
+            let (appid, exe_path) = self
+                .config
+                .entry(&exe)
+                .map(|e| (steam::appid_for_exe(&e.exe_path), e.exe_path.clone()))
+                .unwrap_or((None, String::new()));
+            self.spawn_steam(&exe, vec![term], appid, exe_path, false);
+            self.notice = Some("Looking up Steam art…".to_string());
+        }
+    }
+
+    fn custom_status_window(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Title").strong());
+        ui.add(
+            egui::TextEdit::singleline(&mut self.custom_form.title)
+                .desired_width(340.0)
+                .font(egui::FontId::proportional(16.0))
+                .hint_text("Big title on Discord"),
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("Activity type").strong());
+        ui.horizontal_wrapped(|ui| {
+            for (label, kind) in [
+                ("Playing", "playing"),
+                ("Listening", "listening"),
+                ("Watching", "watching"),
+                ("Competing", "competing"),
+            ] {
+                if ui
+                    .add(egui::Button::new(label).selected(self.custom_form.kind == kind))
+                    .clicked()
+                {
+                    self.custom_form.kind = kind.to_string();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Line 2 — Details").strong());
+        ui.add(
+            egui::TextEdit::singleline(&mut self.custom_form.details)
+                .desired_width(340.0)
+                .hint_text("Second line (optional)"),
+        );
+        ui.label(RichText::new("Line 3 — State").strong());
+        ui.add(
+            egui::TextEdit::singleline(&mut self.custom_form.state)
+                .desired_width(340.0)
+                .hint_text("Third line (optional)"),
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("Picture").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Image URL:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.custom_form.image_url)
+                    .desired_width(230.0)
+                    .hint_text("https://…jpg"),
+            );
+            if ui.button("Upload image file…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png", "jpg", "jpeg", "webp", "gif"])
+                    .pick_file()
+                {
+                    match std::fs::read(&path) {
+                        Ok(bytes) if bytes.len() <= 25 * 1024 * 1024 => {
+                            let filename = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "image.png".to_string());
+                            self.spawn_image_upload("__custom_status__", bytes, filename);
+                            self.notice =
+                                Some("Uploading image to catbox.moe…".to_string());
+                        }
+                        Ok(_) => {
+                            self.notice =
+                                Some("Image is too large (max 25 MB).".to_string());
+                        }
+                        Err(e) => {
+                            self.notice =
+                                Some(format!("Could not read image file: {e}"));
+                        }
+                    }
+                }
+            }
+        });
+        let mut elapsed = self.custom_form.show_elapsed;
+        if ui.checkbox(&mut elapsed, "Show elapsed time").changed() {
+            self.custom_form.show_elapsed = elapsed;
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Broadcast").color(egui::Color32::WHITE))
+                        .fill(col(0x58, 0x65, 0xf2)),
+                )
+                .clicked()
+            {
+                self.broadcast_custom();
+            }
+            if ui
+                .add_enabled(
+                    self.custom_active,
+                    egui::Button::new(RichText::new("Stop").color(egui::Color32::WHITE))
+                        .fill(col(0xda, 0x37, 0x3c)),
+                )
+                .clicked()
+            {
+                self.stop_custom();
+            }
+        });
+        if self.custom_active {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Live now — game detection is paused while custom status is on.").weak());
+        }
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Discord Application ID").strong());
+        ui.label(RichText::new("Free ID from your own app at discord.com/developers/applications. This is NOT your password/token — the app never logs into Discord.").weak());
+        ui.horizontal_wrapped(|ui| {
+            // Always masked — never displayed in plain text. Leave empty
+            // to use the bundled default Application ID.
+            ui.add(
+                egui::TextEdit::singleline(&mut self.client_id_input)
+                    .desired_width(230.0)
+                    .password(true)
+                    .hint_text("Optional — blank uses the bundled default"),
+            );
+            if ui.button("Save & Connect").clicked() {
+                let id = self.client_id_input.trim().to_string();
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+                    self.notice = Some("That doesn't look like an Application ID (digits only). Copy it from the Developer Portal's General Information page.".to_string());
+                } else {
+                    self.config.client_id = id.clone();
+                    self.save();
+                    let _ = self.discord_tx.send(DiscordCmd::Connect(id));
+                    self.resend_current();
+                    self.notice = Some("Client ID saved. Make sure the Discord desktop app is open.".to_string());
+                }
+            }
+            if ui.button("Open Developer Portal").clicked() {
+                open_url("https://discord.com/developers/applications");
+            }
+        });
+
+        if self.config.client_id.trim().is_empty() && !config::BUNDLED_CLIENT_ID.is_empty() {
+            ui.label(RichText::new("No personal ID set — using the bundled default app. Paste your own ID above only if you want a different profile name/art.").weak());
+        }
+
+        egui::CollapsingHeader::new("How to create the free Application ID (2 minutes)")
+            .default_open(self.config.effective_client_id().is_empty())
+            .show(ui, |ui| {
+                ui.label("1. Open the Developer Portal (button above) and sign in — in your browser, once.");
+                ui.label("2. “New Application” → name it whatever you want shown on Discord (e.g. “My Games”). No bot needed.");
+                ui.label("3. On the General Information page, copy the Application ID and paste it above.");
+                ui.label("4. Keep the Discord desktop app open, with User Settings → Activity Privacy → “Share your activity status” ON.");
+                ui.label("Thumbnails: paste any direct image URL in My Apps (Steam art auto-fills it), or upload art under Rich Presence → Art Assets in the portal and type its lowercase key as the Asset key.");
+            });
+
+        ui.add_space(8.0);
+        let mut detect_browsers = self.config.detect_browsers_utilities;
+        if ui.checkbox(&mut detect_browsers, "Detect browsers & utilities").changed() {
+            self.config.detect_browsers_utilities = detect_browsers;
+            self.save();
+        }
+        if !detect_browsers {
+            ui.label(
+                RichText::new("Smart auto-ignore: browsers, terminals and system utilities are skipped unless added manually.")
+                    .weak()
+                    .size(11.0),
+            );
+        }
+        let mut paused = self.config.paused;
+        if ui.checkbox(&mut paused, "Pause all Discord presence (tray menu has this too)").changed() {
+            self.set_paused(paused);
+        }
+        let mut ask = self.config.ask_before_show;
+        if ui.checkbox(&mut ask, "Ask first — confirm new games before showing them (recommended)").changed() {
+            self.config.ask_before_show = ask;
+            self.save();
+        }
+        let mut game_title = self.config.use_game_as_title;
+        if ui
+            .checkbox(&mut game_title, "Show game name as the big Discord title (instead of the app name “RPC”)")
+            .changed()
+        {
+            self.config.use_game_as_title = game_title;
+            self.save();
+            self.resend_current();
+        }
+        let mut elapsed = self.config.show_elapsed;
+        if ui.checkbox(&mut elapsed, "Show elapsed time on Discord").changed() {
+            self.config.show_elapsed = elapsed;
+            self.save();
+            self.resend_current();
+        }
+        let mut broadcast_running = self.config.broadcast_running_games;
+        if ui
+            .checkbox(&mut broadcast_running, "Broadcast ticked apps even when not focused")
+            .changed()
+        {
+            self.config.broadcast_running_games = broadcast_running;
+            self.save();
+        }
+        let mut auto_upload = self.config.auto_upload_icon;
+        if ui
+            .checkbox(&mut auto_upload, "Auto-upload exe icon (catbox.moe) when a game has no thumbnail")
+            .changed()
+        {
+            self.config.auto_upload_icon = auto_upload;
+            self.save();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Status line (under the game name):");
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.config.state_text).desired_width(160.0))
+                .changed()
+            {
+                self.save();
+                self.resend_current();
+            }
+        });
+        let mut minimize = self.config.minimize_to_tray;
+        if ui.checkbox(&mut minimize, "Minimize to system tray on close").changed() {
+            self.config.minimize_to_tray = minimize;
+            self.save();
+        }
+        let mut auto_clear = self.config.auto_clear_on_blur;
+        if ui
+            .checkbox(&mut auto_clear, "Auto-clear Discord status when app loses focus or closes")
+            .changed()
+        {
+            self.config.auto_clear_on_blur = auto_clear;
+            self.save();
+        }
+        let mut autostart = self.config.autostart;
+        if ui.checkbox(&mut autostart, "Start with Windows").changed() {
+            match set_autostart(autostart) {
+                Ok(()) => {
+                    self.config.autostart = autostart;
+                    self.save();
+                }
+                Err(e) => {
+                    self.notice = Some(e);
+                }
+            }
+        }
+        ui.add_space(4.0);
+        if ui.button("Open config folder").clicked() {
+            if let Some(parent) = config::config_path().parent().map(|p: &std::path::Path| p.to_path_buf()) {
+                let _ = Command::new("explorer").arg(parent).spawn();
+            } else {
+                let _ = Command::new("explorer").arg(".").spawn();
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Updates").strong());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.update_busy, egui::Button::new("Check for updates"))
+                .clicked()
+            {
+                self.check_for_updates();
+            }
+            if let Some((tag, url)) = self.update_available.clone() {
+                ui.label(
+                    RichText::new(format!("{tag} available"))
+                        .color(col(0x23, 0xa5, 0x5a))
+                        .strong(),
+                );
+                if ui
+                    .add_enabled(
+                        !self.update_busy,
+                        egui::Button::new(
+                            RichText::new("Download & install update")
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(col(0x58, 0x65, 0xf2)),
+                    )
+                    .clicked()
+                {
+                    self.download_update(url);
+                }
+            }
+        });
+        if let Some(s) = &self.update_status {
+            ui.label(RichText::new(s).weak().size(12.0));
+        }
+        ui.label(
+            RichText::new(format!(
+                "Version {} • {}",
+                update::APP_VERSION,
+                update::UPDATE_REPO
+            ))
+            .weak()
+            .size(11.0),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+fn main() -> Result<(), eframe::Error> {
+    // Single-instance guard: hold a localhost port for the process lifetime.
+    let listener = match TcpListener::bind("127.0.0.1:47821") {
+        Ok(l) => l,
+        Err(_) => {
+            already_running_box();
+            return Ok(());
+        }
+    };
+
+    let (rgba, w, h) = make_icon_rgba(128);
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Game RPC")
+        .with_inner_size([540.0, 650.0])
+        .with_min_inner_size([430.0, 560.0])
+        .with_icon(egui::IconData {
+            rgba,
+            width: w,
+            height: h,
+        });
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Game RPC",
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, listener)))),
+    )
+}
