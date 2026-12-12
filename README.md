@@ -73,11 +73,7 @@ That's it — the app never sees your password or token.
   key, never a local file. The exe's own icon is shown in the app's
   prompt/list for identification, and **Export icon PNG** (largest
   embedded size, up to 256×256) saves it for uploading to the portal
-  as an asset key for non-Steam games. Optionally paste your own
-  portal app's **Bot Token** in Settings: icons then auto-upload to
-  your app as portal assets (rendered in voice tiles too) instead of
-  Catbox. The token stays in your local config only — never share it.
-  **Upload icon online** (opt-in,
+  as an asset key for non-Steam games. **Upload icon online** (opt-in,
   per app) instead uploads that PNG anonymously to catbox.moe and
   fills the app's Image URL with the returned public link — convenient,
   but that third-party host's links aren't guaranteed permanent. The

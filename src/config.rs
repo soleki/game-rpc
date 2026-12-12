@@ -148,12 +148,6 @@ pub struct Config {
     /// catbox.moe automatically so Discord can display it.
     #[serde(default = "default_true")]
     pub auto_upload_icon: bool,
-    /// Optional bot token for the user's OWN portal app. When set, icon
-    /// uploads go to the portal as real assets (voice tiles render
-    /// those reliably) instead of Catbox. Stored only in the local
-    /// config file — never share it.
-    #[serde(default)]
-    pub bot_token: String,
     /// Detect browsers/terminals/system utilities too (overrides the
     /// smart auto-ignore list when enabled).
     #[serde(default)]
@@ -186,7 +180,6 @@ impl Default for Config {
             paused: false,
             use_game_as_title: true,
             auto_upload_icon: true,
-            bot_token: String::new(),
             detect_browsers_utilities: false,
             minimize_to_tray: true,
             auto_clear_on_blur: false,
