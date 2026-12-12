@@ -160,26 +160,67 @@ pub fn portal_upload_asset(
         "file_size": png.len(),
     })
     .to_string();
-    let init_resp = agent
+    let init_resp = match agent
         .post(&format!(
             "https://discord.com/api/v10/applications/{app_id}/assets/upload"
         ))
         .set("Authorization", &auth)
         .set("Content-Type", "application/json")
         .send_bytes(init_body.as_bytes())
-        .ok()?;
-    let init_text = init_resp.into_string().ok()?;
-    let init: serde_json::Value = serde_json::from_str(&init_text).ok()?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            crate::tray_log(&format!(
+                "portal step1 HTTP {code}: {}",
+                crate::truncate(&body, 200)
+            ));
+            return None;
+        }
+        Err(e) => {
+            crate::tray_log(&format!("portal step1 failed: {e:?}"));
+            return None;
+        }
+    };
+    let init_text = match init_resp.into_string() {
+        Ok(t) => t,
+        Err(e) => {
+            crate::tray_log(&format!("portal step1 read failed: {e:?}"));
+            return None;
+        }
+    };
+    let init: serde_json::Value = match serde_json::from_str(&init_text) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::tray_log(&format!(
+                "portal step1 bad json {e:?}: {}",
+                crate::truncate(&init_text, 200)
+            ));
+            return None;
+        }
+    };
     let upload_url = init.get("upload_url")?.as_str()?;
     let upload_filename = init.get("upload_filename")?.as_str()?;
 
     // 2) PUT the file bytes to the returned storage URL.
-    agent
+    if let Err(e) = agent
         .put(upload_url)
         .set("Content-Type", content_type_for(&filename))
         .set("Content-Length", &png.len().to_string())
         .send_bytes(png)
-        .ok()?;
+    {
+        match e {
+            ureq::Error::Status(code, resp) => {
+                let body = resp.into_string().unwrap_or_default();
+                crate::tray_log(&format!(
+                    "portal step2 PUT HTTP {code}: {}",
+                    crate::truncate(&body, 200)
+                ));
+            }
+            other => crate::tray_log(&format!("portal step2 PUT failed: {other:?}")),
+        }
+        return None;
+    }
 
     // 3) Register the asset under our key (public).
     let reg_body = serde_json::json!({
@@ -188,22 +229,37 @@ pub fn portal_upload_asset(
         "visibility": "public",
     })
     .to_string();
-    let reg_resp = agent
+    let reg_resp = match agent
         .post(&format!(
             "https://discord.com/api/v10/applications/{app_id}/assets"
         ))
         .set("Authorization", &auth)
         .set("Content-Type", "application/json")
         .send_bytes(reg_body.as_bytes())
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            crate::tray_log(&format!(
+                "portal step3 HTTP {code}: {}",
+                crate::truncate(&body, 200)
+            ));
+            return None;
+        }
+        Err(e) => {
+            crate::tray_log(&format!("portal step3 failed: {e:?}"));
+            return None;
+        }
+    };
     let reg_text = reg_resp.into_string().ok()?;
     let reg: serde_json::Value = serde_json::from_str(&reg_text).ok()?;
-    Some(
-        reg.get("name")
-            .and_then(|n| n.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or(asset_key),
-    )
+    let name = reg
+        .get("name")
+        .and_then(|n| n.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| asset_key.to_string());
+    crate::tray_log(&format!("portal asset registered: {name}"));
+    Some(name)
 }
 
 #[cfg(test)]
@@ -219,6 +275,22 @@ mod tests {
         assert_eq!(sanitize_asset_key(""), "game-icon");
         assert_eq!(sanitize_asset_key("!!!"), "game-icon");
         assert_eq!(sanitize_asset_key(&"a".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    #[ignore = "live portal upload using bot token from local config (prints no secrets)"]
+    fn portal_upload_live_probe() {
+        let path = crate::config::config_path();
+        let text = std::fs::read_to_string(&path).expect("config readable");
+        let cfg: serde_json::Value = serde_json::from_str(&text).expect("config json");
+        let token = cfg.get("bot_token").and_then(|v| v.as_str()).unwrap_or("");
+        let client_id = cfg.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(!token.is_empty(), "no bot token saved in config");
+        assert!(!client_id.is_empty(), "no client_id saved in config");
+        let png = png_bytes(&[255, 0, 0, 255], 1, 1);
+        let name = portal_upload_asset(client_id, token, &png, "probe.png", "gamerpc-probe-test");
+        println!("portal probe result: {name:?}");
+        assert!(name.is_some(), "portal upload failed (see gamerpc-tray.log)");
     }
 
     #[test]

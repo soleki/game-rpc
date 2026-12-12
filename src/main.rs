@@ -156,6 +156,51 @@ fn upload_icon_best(
     upload::upload_image_to_catbox(png, filename)
 }
 
+/// Spawn per-entry exe-icon re-uploads (portal-preferred) whose results
+/// arrive on the upload channel and are applied by drain_uploads.
+fn spawn_portal_migrations(
+    upload_tx: &Sender<UploadResult>,
+    app_id: &str,
+    bot_token: &str,
+    targets: Vec<(String, String)>,
+) {
+    for (exe_name, exe_path) in targets {
+        let tx = upload_tx.clone();
+        let portal_app_id = app_id.to_string();
+        let portal_token = bot_token.to_string();
+        std::thread::spawn(move || {
+            if let Some(url) =
+                icon::extract_best_icon_rgba(&exe_path).and_then(|(rgba, w, h)| {
+                    let png = icon::png_bytes(&rgba, w, h);
+                    let stem: String = exe_name
+                        .trim_end_matches(".exe")
+                        .chars()
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    upload_icon_best(
+                        &png,
+                        &format!("{stem}-icon.png"),
+                        &stem,
+                        &portal_app_id,
+                        &portal_token,
+                    )
+                })
+            {
+                let _ = tx.send(UploadResult {
+                    exe_name: exe_name.clone(),
+                    url: Some(url),
+                });
+            }
+        });
+    }
+}
+
 fn open_url(url: &str) {
     let _ = Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
@@ -356,45 +401,29 @@ impl App {
         // Self-update results.
         let (update_tx, update_rx) = channel::<UpdateEvent>();
 
-        // One-time repair: entries auto-fetched as landscape Steam
-        // capsules (616×353 / 231×87, which Discord square-crops badly)
-        // get replaced with the square exe icon upload.
+        // One-time repairs at startup:
+        // - landscape Steam capsules -> square exe icon upload
+        // - existing Catbox icons -> portal assets (when a bot token
+        //   is set, so they also render in voice tiles)
         if config.auto_upload_icon {
+            let has_token = !config.bot_token.trim().is_empty();
             let targets: Vec<(String, String)> = config
                 .apps
                 .iter()
-                .filter(|e| e.has_auto_landscape_steam_capsule())
+                .filter(|e| {
+                    e.has_auto_landscape_steam_capsule()
+                        || (has_token
+                            && e.asset_key.trim().is_empty()
+                            && e.image_url.contains("files.catbox.moe"))
+                })
                 .map(|e| (e.exe_name.clone(), e.exe_path.clone()))
                 .collect();
-            for (exe_name, exe_path) in targets {
-                let tx = upload_tx.clone();
-                let portal_app_id = config.effective_client_id().to_string();
-                let portal_token = config.bot_token.clone();
-                std::thread::spawn(move || {
-                    if let Some(url) =
-                        icon::extract_best_icon_rgba(&exe_path).and_then(|(rgba, w, h)| {
-                            let png = icon::png_bytes(&rgba, w, h);
-                            let stem: String = exe_name
-                                .trim_end_matches(".exe")
-                                .chars()
-                                .map(|c| {
-                                    if c.is_alphanumeric() || c == '-' || c == '_' {
-                                        c
-                                    } else {
-                                        '_'
-                                    }
-                                })
-                                .collect();
-                            upload_icon_best(&png, &format!("{stem}-icon.png"), &stem, &portal_app_id, &portal_token)
-                        })
-                    {
-                        let _ = tx.send(UploadResult {
-                            exe_name: exe_name.clone(),
-                            url: Some(url),
-                        });
-                    }
-                });
-            }
+            spawn_portal_migrations(
+                &upload_tx,
+                &config.effective_client_id().to_string(),
+                &config.bot_token.clone(),
+                targets,
+            );
         }
 
         // Tray event forwarding thread (pokes egui to repaint even when hidden).
@@ -967,6 +996,32 @@ impl App {
             self.current = Some(cur.clone());
             self.send_presence(&cur.exe_name.clone(), &name, large, cur.started_secs);
         }
+    }
+
+    /// Convert existing Catbox-hosted icons to portal assets (called
+    /// when a bot token is first saved).
+    fn migrate_catbox_entries_to_portal(&mut self) {
+        if self.config.bot_token.trim().is_empty() {
+            return;
+        }
+        let targets: Vec<(String, String)> = self
+            .config
+            .apps
+            .iter()
+            .filter(|e| {
+                e.asset_key.trim().is_empty() && e.image_url.contains("files.catbox.moe")
+            })
+            .map(|e| (e.exe_name.clone(), e.exe_path.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let app_id = self.config.effective_client_id().to_string();
+        let token = self.config.bot_token.clone();
+        spawn_portal_migrations(&self.upload_tx, &app_id, &token, targets);
+        self.notice = Some(
+            "Converting uploaded icons to portal assets (for voice tiles)…".to_string(),
+        );
     }
 
     fn spawn_image_upload(&mut self, exe_name: &str, bytes: Vec<u8>, filename: String) {
@@ -2309,8 +2364,12 @@ impl App {
                     .hint_text("Bot token for your own portal app"),
             );
             if token_resp.changed() {
+                let was_empty = self.config.bot_token.trim().is_empty();
                 self.config.bot_token = self.bot_token_input.trim().to_string();
                 self.save();
+                if was_empty && !self.config.bot_token.trim().is_empty() {
+                    self.migrate_catbox_entries_to_portal();
+                }
             }
         });
         ui.label(
