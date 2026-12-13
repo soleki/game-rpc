@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { width: 280px; font-family: system-ui, sans-serif; padding: 12px; background: #1e1f22; color: #dbdee1; }
+      h3 { margin: 0 0 10px; font-size: 14px; }
+      label { font-size: 12px; color: #b5bac1; }
+      input[type="password"] { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 6px; background: #111214; color: #dbdee1; border: 1px solid #3f4147; border-radius: 6px; }
+      p { color: #b5bac1; font-size: 12px; line-height: 1.45; }
+    </style>
+  </head>
+  <body>
+    <h3>GameRPC NHentai Bridge</h3>
+    <label><input type="checkbox" id="enabled" /> Enabled</label>
+    <div style="margin-top: 10px">
+      <label for="token">Bridge token (only if set in GameRPC Settings)</label>
+      <input id="token" type="password" placeholder="Optional" />
+    </div>
+    <p>
+      Open a gallery or reader page on nhentai.net — its title and reading
+      progress appear on your Discord status via GameRPC. Everything stays
+      between this browser and the app on your own PC (127.0.0.1).
+    </p>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "GameRPC NHentai Bridge",
+  "version": "1.0.0",
+  "description": "Sends the NHentai title and reading progress you are viewing to GameRPC for Discord Rich Presence.",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://nhentai.net/*",
+    "http://127.0.0.1:47822/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://nhentai.net/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

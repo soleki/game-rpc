@@ -127,6 +127,14 @@ impl Default for CustomStatus {
     }
 }
 
+fn default_bridge_details() -> String {
+    "Reading on NHentai".to_string()
+}
+
+fn default_bridge_state() -> String {
+    "{status}".to_string()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -166,6 +174,21 @@ pub struct Config {
     /// Last used manual custom status preset.
     #[serde(default)]
     pub custom_status: Option<CustomStatus>,
+    /// Browser bridge (Chrome extension -> localhost) enabled.
+    #[serde(default = "default_true")]
+    pub bridge_enabled: bool,
+    /// Optional shared token the extension must send (empty = accept any local caller).
+    #[serde(default)]
+    pub bridge_token: String,
+    /// Details line template for bridge events; {status} is substituted.
+    #[serde(default = "default_bridge_details")]
+    pub bridge_details_template: String,
+    /// State line template for bridge events; {status} is substituted.
+    #[serde(default = "default_bridge_state")]
+    pub bridge_state_template: String,
+    /// Show elapsed timer for bridge presence.
+    #[serde(default = "default_true")]
+    pub bridge_show_elapsed: bool,
     pub apps: Vec<AppEntry>,
 }
 
@@ -185,6 +208,11 @@ impl Default for Config {
             auto_clear_on_blur: false,
             broadcast_running_games: false,
             custom_status: None,
+            bridge_enabled: true,
+            bridge_token: String::new(),
+            bridge_details_template: default_bridge_details(),
+            bridge_state_template: default_bridge_state(),
+            bridge_show_elapsed: true,
             apps: Vec::new(),
         }
     }
@@ -310,6 +338,10 @@ mod tests {
         assert!(!cfg.auto_clear_on_blur);
         assert!(!cfg.broadcast_running_games);
         assert!(cfg.custom_status.is_none());
+        assert!(cfg.bridge_enabled);
+        assert_eq!(cfg.bridge_details_template, "Reading on NHentai");
+        assert_eq!(cfg.bridge_state_template, "{status}");
+        assert!(cfg.bridge_show_elapsed);
         assert_eq!(cfg.effective_client_id(), "1581292495793557616");
     }
 }

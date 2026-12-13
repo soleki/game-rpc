@@ -3,6 +3,7 @@
 mod config;
 mod detect;
 mod discord;
+mod bridge;
 mod icon;
 mod steam;
 mod update;
@@ -88,7 +89,7 @@ fn card_frame() -> egui::Frame {
     egui::Frame::default()
         .fill(col(0x2b, 0x2d, 0x31))
         .rounding(egui::Rounding::same(8.0))
-        .stroke(egui::Stroke::new(1.0, col(0x23, 0x24, 0x26)))
+        .stroke(egui::Stroke::new(1.0, col(0x3f, 0x41, 0x47)))
         .inner_margin(egui::Margin::same(12.0))
 }
 
@@ -115,6 +116,28 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let cx = if *on { rect.right() - 11.0 } else { rect.left() + 11.0 };
     painter.circle_filled(egui::pos2(cx, rect.center().y), 8.0, egui::Color32::WHITE);
     resp.on_hover_text(if *on { "On — click to hide" } else { "Off — click to show" })
+}
+
+/// Settings row: muted label left, emerald toggle switch right.
+/// Returns true when the switch was clicked (value already flipped).
+fn settings_toggle(ui: &mut egui::Ui, label: &str, value: &mut bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(col(0xb5, 0xba, 0xc1)).size(13.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            clicked = toggle_switch(ui, value).clicked();
+        });
+    });
+    clicked
+}
+
+fn section_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .strong()
+            .color(col(0xf2, 0xf3, 0xf5))
+            .size(14.0),
+    );
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -220,7 +243,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let status = if enabled {
-        let value = format!("\"{}\"", exe.display());
+        let value = format!("\"{}\" --tray", exe.display());
         Command::new("reg")
             .args(["add", key, "/v", "GameRPC", "/t", "REG_SZ", "/d", &value, "/f"])
             .status()
@@ -312,6 +335,120 @@ struct SteamResult {
     force_replace: bool,
 }
 
+/// Bridge presence state shared between the tray thread (which processes
+/// bridge events even while the window is hidden) and the UI thread.
+#[derive(Default)]
+struct BridgeShared {
+    active: bool,
+    custom_active: bool,
+    started_secs: i64,
+    title: String,
+    last_at: Option<Instant>,
+}
+
+/// Snapshot of bridge Settings fields, refreshed by the UI whenever they
+/// change, so the tray thread can apply events without owning Config.
+#[derive(Clone)]
+struct BridgeCfg {
+    enabled: bool,
+    token: String,
+    details_template: String,
+    state_template: String,
+    show_elapsed: bool,
+}
+
+fn bridge_cfg_from_config(c: &Config) -> BridgeCfg {
+    BridgeCfg {
+        enabled: c.bridge_enabled,
+        token: c.bridge_token.clone(),
+        details_template: c.bridge_details_template.clone(),
+        state_template: c.bridge_state_template.clone(),
+        show_elapsed: c.bridge_show_elapsed,
+    }
+}
+
+/// Apply one bridge event on the tray thread: validate, compose the
+/// presence from templates, and send it to the Discord thread.
+fn process_bridge_event(
+    ev: bridge::BridgeEvent,
+    shared: &std::sync::Arc<std::sync::Mutex<BridgeShared>>,
+    cfg_snapshot: &std::sync::Arc<std::sync::Mutex<BridgeCfg>>,
+    discord_tx: &Sender<DiscordCmd>,
+) {
+    let cfg = cfg_snapshot
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    if !cfg.enabled {
+        return;
+    }
+    let expected = cfg.token.trim();
+    if !expected.is_empty() && ev.token.trim() != expected {
+        tray_log("bridge rejected: bad token");
+        return;
+    }
+    let mut sh = shared
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if ev.clear {
+        if sh.active {
+            sh.active = false;
+            sh.last_at = None;
+            drop(sh);
+            let _ = discord_tx.send(DiscordCmd::Clear);
+            tray_log("bridge clear event");
+        }
+        return;
+    }
+    let title = ev.title.trim().to_string();
+    if title.is_empty() || sh.custom_active {
+        return;
+    }
+    let started = if sh.active && sh.title == title {
+        sh.started_secs
+    } else {
+        now_secs()
+    };
+    sh.active = true;
+    sh.title = title.clone();
+    sh.started_secs = started;
+    sh.last_at = Some(Instant::now());
+    drop(sh);
+    let apply_tpl = |tpl: &str| -> String {
+        if tpl.contains("{status}") {
+            tpl.replace("{status}", &ev.status)
+        } else {
+            tpl.trim().to_string()
+        }
+    };
+    let details_s = apply_tpl(&cfg.details_template);
+    let details = if !details_s.is_empty() {
+        Some(details_s)
+    } else if !ev.status.is_empty() {
+        Some(ev.status.clone())
+    } else {
+        None
+    };
+    let state_s = apply_tpl(&cfg.state_template);
+    let state = if state_s.is_empty() {
+        None
+    } else {
+        Some(state_s)
+    };
+    let _ = discord_tx.send(DiscordCmd::Set(PresenceData {
+        kind: discord::PresenceKind::Playing,
+        name: Some(title.clone()),
+        details,
+        state,
+        large_image: None,
+        small_image: None,
+        large_text: title.clone(),
+        watch: None,
+        start_secs: if cfg.show_elapsed { started } else { 0 },
+    }));
+    tray_log(&format!("bridge presence: {title} | {}", ev.status));
+}
+
 struct UploadResult {
     exe_name: String,
     url: Option<String>,
@@ -336,10 +473,17 @@ struct App {
     show_settings: bool,
     app_filter: String,
     client_id_input: String,
+    bridge_token_input: String,
 
     show_custom_window: bool,
     custom_form: config::CustomStatus,
     custom_active: bool,
+    expanded_apps: HashSet<String>,
+    bridge_shared: std::sync::Arc<std::sync::Mutex<BridgeShared>>,
+    bridge_cfg: std::sync::Arc<std::sync::Mutex<BridgeCfg>>,
+    bridge_active: bool,
+    bridge_started_secs: i64,
+    bridge_title: String,
     notice: Option<String>,
     quit_requested: bool,
 
@@ -383,12 +527,21 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, listener: TcpListener) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, listener: TcpListener, start_hidden: bool) -> Self {
         cc.egui_ctx.set_visuals(discord_visuals());
         let ctx = cc.egui_ctx.clone();
         let mut config = config::load();
         if config.resolve_conflicting_toggles() {
             let _ = config::save(&config);
+        }
+        if config.autostart {
+            // Re-register with the current exe path + --tray flag so
+            // Windows startup launches straight into the tray.
+            let _ = set_autostart(true);
+        }
+        if config.autostart {
+            // Re-register with the current exe path + --tray flag.
+            let _ = set_autostart(true);
         }
         // A stale "paused" from last session is fine to keep; tray reflects it.
 
@@ -410,6 +563,9 @@ impl App {
         let (upload_tx, upload_rx) = channel::<UploadResult>();
         // Self-update results.
         let (update_tx, update_rx) = channel::<UpdateEvent>();
+        // Browser bridge (Chrome extension -> localhost:47822).
+        let (bridge_tx, bridge_rx) = channel::<bridge::BridgeEvent>();
+        bridge::spawn(bridge_tx);
 
         // One-time repairs at startup:
         // - landscape Steam capsules -> square exe icon upload
@@ -457,11 +613,15 @@ impl App {
             }
         };
 
-        let window_visible_shared = std::sync::Arc::new(AtomicBool::new(true));
+        let window_visible_shared = std::sync::Arc::new(AtomicBool::new(!start_hidden));
+        let bridge_shared = std::sync::Arc::new(std::sync::Mutex::new(BridgeShared::default()));
+        let bridge_cfg = std::sync::Arc::new(std::sync::Mutex::new(bridge_cfg_from_config(&config)));
         let quit_shared = std::sync::Arc::new(AtomicBool::new(false));
         {
             let tx = tray_tx;
             let wake = ctx.clone();
+            let bridge_shared_t = bridge_shared.clone();
+            let bridge_cfg_t = bridge_cfg.clone();
             let vis_shared = window_visible_shared.clone();
             let quit_thread = quit_shared.clone();
             let discord_tx_thread = discord_tx.clone();
@@ -576,6 +736,35 @@ impl App {
                             acted = true;
                         }
                     }
+                    // Bridge events are processed here (always running),
+                    // so browser presence works while hidden to tray.
+                    while let Ok(ev) = bridge_rx.try_recv() {
+                        process_bridge_event(
+                            ev,
+                            &bridge_shared_t,
+                            &bridge_cfg_t,
+                            &discord_tx_thread,
+                        );
+                    }
+                    {
+                        let mut sh = bridge_shared_t
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if sh.active {
+                            if let Some(t) = sh.last_at {
+                                if t.elapsed() > Duration::from_secs(30) {
+                                    sh.active = false;
+                                    sh.last_at = None;
+                                    drop(sh);
+                                    tray_log(
+                                        "bridge timed out (30s no events), clearing",
+                                    );
+                                    let _ =
+                                        discord_tx_thread.send(DiscordCmd::Clear);
+                                }
+                            }
+                        }
+                    }
                     if acted {
                         wake.request_repaint();
                     }
@@ -592,6 +781,7 @@ impl App {
 
         Self {
             client_id_input: config.client_id.clone(),
+            bridge_token_input: config.bridge_token.clone(),
 
             config,
             show_settings: show_settings_init,
@@ -599,6 +789,12 @@ impl App {
             show_custom_window: show_custom_init,
             custom_form: custom_form_init,
             custom_active: false,
+            expanded_apps: HashSet::new(),
+            bridge_shared,
+            bridge_cfg,
+            bridge_active: false,
+            bridge_started_secs: 0,
+            bridge_title: String::new(),
             notice: None,
             quit_requested: false,
             pending: None,
@@ -940,6 +1136,15 @@ impl App {
             Some((app.pid, app.exe_name.clone())),
         );
         self.custom_active = false;
+        self.bridge_active = false;
+        {
+            let mut sh = self
+                .bridge_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sh.active = false;
+            sh.custom_active = false;
+        }
         self.last_shown_exe = Some(app.exe_name.clone());
         self.current = Some(Current {
             exe_name: app.exe_name.clone(),
@@ -990,6 +1195,15 @@ impl App {
             watch: None,
             start_secs: if f.show_elapsed { started } else { 0 },
         }));
+        self.bridge_active = false;
+        {
+            let mut sh = self
+                .bridge_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sh.active = false;
+            sh.custom_active = true;
+        }
         self.custom_active = true;
         self.config.custom_status = Some(f);
         self.save();
@@ -1198,12 +1412,22 @@ impl App {
     /// re-send the Discord activity on every keystroke.
     fn flush_changes(&mut self) {
         self.save();
+        self.refresh_bridge_snapshot();
+        if self.custom_active || self.bridge_active {
+            return;
+        }
         if let Some(cur) = self.current.clone() {
             let mode_now = self.config.entry(&cur.exe_name).map(|e| e.mode);
             match mode_now {
                 Some(Mode::Blocked) => self.clear_current(),
                 _ => self.resend_current(),
             }
+        }
+    }
+
+    fn refresh_bridge_snapshot(&self) {
+        if let Ok(mut g) = self.bridge_cfg.lock() {
+            *g = bridge_cfg_from_config(&self.config);
         }
     }
 
@@ -1335,8 +1559,8 @@ impl App {
         if self.config.paused {
             return;
         }
-        // A live custom status takes precedence over game detection.
-        if self.custom_active {
+        // A live custom/bridge status takes precedence over game detection.
+        if self.custom_active || self.bridge_active {
             return;
         }
         // Optional: clear the status shortly after the shown app loses
@@ -1558,6 +1782,17 @@ impl eframe::App for App {
         self.drain_steam();
         self.drain_uploads();
         self.drain_updates();
+        // Sync bridge state processed by the tray thread (works while
+        // hidden; here it just mirrors into UI fields for display/poll).
+        {
+            let sh = self
+                .bridge_shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.bridge_active = sh.active;
+            self.bridge_title = sh.title.clone();
+            self.bridge_started_secs = sh.started_secs;
+        }
 
         if let Some(t) = self.save_deadline {
             if Instant::now() >= t {
@@ -1661,15 +1896,44 @@ impl App {
                 ("Discord not open", col(0xfa, 0xa8, 0x1f))
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Game RPC").strong().size(22.0));
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Game RPC")
+                            .strong()
+                            .color(col(0xf2, 0xf3, 0xf5))
+                            .size(22.0),
+                    );
+                    let subtitle = if ui.available_width() < 560.0 {
+                        "Broadcasting your PC games"
+                    } else {
+                        "Automatically detecting and broadcasting games running on your PC"
+                    };
+                    ui.label(RichText::new(subtitle).color(col(0x80, 0x84, 0x8e)).size(12.0));
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    pill_frame(col(0x2b, 0x2d, 0x31)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                            ui.painter().circle_filled(rect.center(), 4.5, pill_color);
-                            ui.label(RichText::new(pill_text).size(12.0));
-                        });
+                    ui.vertical(|ui| {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                pill_frame(col(0x31, 0x33, 0x38)).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        // RTL layout inherited from the outer
+                                        // right-aligned column: label first
+                                        // renders rightmost, dot ends up left.
+                                        ui.label(RichText::new(pill_text).size(12.0));
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(10.0, 10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter()
+                                            .circle_filled(rect.center(), 4.5, pill_color);
+                                    });
+                                });
+                            },
+                        );
+                        if ui.button("Custom Status").clicked() {
+                            self.show_custom_window = true;
+                        }
                     });
                 });
             });
@@ -1695,17 +1959,26 @@ impl App {
                         ))
                         .strong(),
                     );
+                } else if self.bridge_active {
+                    ui.label(
+                        RichText::new(format!("Reading: {}", self.bridge_title)).strong(),
+                    );
+                    if self.config.bridge_show_elapsed {
+                        ui.label(
+                            RichText::new(format!(
+                                "({})",
+                                format_elapsed(self.bridge_started_secs)
+                            ))
+                            .weak(),
+                        );
+                    }
                 } else if let Some(cur) = &self.current {
                     ui.label(RichText::new(format!("Showing: {}", cur.display_name)).strong());
                     if self.config.show_elapsed {
                         ui.label(RichText::new(format!("({})", format_elapsed(cur.started_secs))).weak());
                     }
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Custom Status").clicked() {
-                        self.show_custom_window = true;
-                    }
-                });
+
             });
 
             if let Some(n) = self.notice.clone() {
@@ -1727,35 +2000,59 @@ impl App {
             if let Some(p) = self.pending.clone() {
                 let p_icon = self.icon_texture(ctx, &p.exe_name.clone(), &p.exe_path.clone());
                 card_frame().show(ui, |ui| {
-                    pill_frame(col(0x3d, 0x2f, 0x14)).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("New App Detected")
-                                .color(col(0xcf, 0x9a, 0x44))
-                                .size(12.0),
-                        );
+                    // Amber header bar.
+                    egui::Frame::default()
+                        .fill(col(0x3d, 0x2f, 0x14))
+                        .rounding(egui::Rounding::same(6.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("⚠ New App Detected")
+                                    .color(col(0xf0, 0xb2, 0x32))
+                                    .strong()
+                                    .size(13.0),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = &p_icon {
+                            ui.add(egui::Image::from_texture(egui::load::SizedTexture { id: tex.id(), size: tex.size_vec2() }).fit_to_exact_size(egui::vec2(40.0, 40.0)));
+                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(&self.pending_title)
+                                    .strong()
+                                    .color(col(0xf2, 0xf3, 0xf5))
+                                    .size(16.0),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} • Running", p.exe_name))
+                                    .color(col(0x80, 0x84, 0x8e))
+                                    .size(12.0),
+                            );
+                        });
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if let Some(tex) = &p_icon {
-                            ui.add(egui::Image::from_texture(egui::load::SizedTexture { id: tex.id(), size: tex.size_vec2() }).fit_to_exact_size(egui::vec2(44.0, 44.0)));
-                        }
-                        ui.vertical(|ui| {
-                            let title_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.pending_title)
-                                    .desired_width(300.0)
-                                    .font(egui::FontId::proportional(16.0))
-                                    .hint_text("Discord status title"),
-                            );
-                            title_resp.on_hover_text("Discord status title — rename it here");
-                            ui.label(RichText::new(format!("{} • Running", p.exe_name)).weak().size(12.0));
-                        });
+                        ui.label(
+                            RichText::new("Discord status title:")
+                                .color(col(0xb5, 0xba, 0xc1))
+                                .size(12.0),
+                        );
+                        let field_w = ui.available_width().max(120.0);
+                        let title_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.pending_title)
+                                .desired_width(field_w)
+                                .hint_text("Discord status title"),
+                        );
+                        title_resp.on_hover_text("Discord status title — rename it here");
                     });
                     let meta = if p.title.is_empty() {
                         truncate(&p.exe_path, 72)
                     } else {
                         format!("{} • {}", truncate(&p.title, 38), truncate(&p.exe_path, 42))
                     };
-                    ui.label(RichText::new(meta).weak().size(11.0));
+                    ui.label(RichText::new(meta).color(col(0x80, 0x84, 0x8e)).size(11.0));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -1974,6 +2271,37 @@ impl App {
         let mut any_visible = false;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+            card_frame().show(ui, |ui| {
+                let total_w = ui.available_width();
+                let status_w = 96.0f32;
+                let broadcast_w = 52.0f32;
+                let details_w = 126.0f32;
+                let actions_w = 30.0f32;
+                let app_w = (total_w - status_w - broadcast_w - details_w - actions_w - 40.0)
+                    .max(150.0);
+                ui.horizontal(|ui| {
+                    for (label, w) in [
+                        ("App / Game", app_w),
+                        ("Status", status_w),
+                        ("Broadcast", broadcast_w),
+                        ("Details", details_w),
+                        ("Actions", actions_w),
+                    ] {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(w, 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(label)
+                                        .color(col(0x80, 0x84, 0x8e))
+                                        .strong()
+                                        .size(11.0),
+                                );
+                            },
+                        );
+                    }
+                });
+                ui.separator();
             for i in 0..self.config.apps.len() {
                 let mut want_fetch = false;
                 let mut want_remove = false;
@@ -1997,16 +2325,19 @@ impl App {
                         .map(|c| c.exe_name.eq_ignore_ascii_case(&entries_snapshot[i].0))
                         .unwrap_or(false);
                     let entry = &mut self.config.apps[i];
-                    card_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if let Some(Some(tex)) = row_icons.get(i) {
-                                ui.add(egui::Image::from_texture(egui::load::SizedTexture { id: tex.id(), size: tex.size_vec2() }).fit_to_exact_size(egui::vec2(32.0, 32.0)));
-                            }
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
+                    ui.horizontal(|ui| {
+                        // App / Game cell (icon + editable title + exe name)
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(app_w, 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if let Some(Some(tex)) = row_icons.get(i) {
+                                    ui.add(egui::Image::from_texture(egui::load::SizedTexture { id: tex.id(), size: tex.size_vec2() }).fit_to_exact_size(egui::vec2(32.0, 32.0)));
+                                }
+                                ui.vertical(|ui| {
                                     let title_resp = ui.add(
                                         egui::TextEdit::singleline(&mut entry.display_name)
-                                            .desired_width(175.0)
+                                            .desired_width((app_w - 44.0).max(90.0))
                                             .font(egui::FontId::proportional(15.0))
                                             .hint_text("Title"),
                                     );
@@ -2015,23 +2346,40 @@ impl App {
                                     if title_changed {
                                         changed_text = true;
                                     }
-                                    if is_live {
-                                        pill_frame(egui::Color32::from_rgba_premultiplied(35, 165, 90, 45)).show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Broadcasting")
-                                                    .color(col(0x23, 0xa5, 0x5a))
-                                                    .strong()
-                                                    .size(11.0),
-                                            );
-                                        });
-                                    }
+                                    ui.label(
+                                        RichText::new(&entry.exe_name)
+                                            .color(col(0x80, 0x84, 0x8e))
+                                            .size(11.0),
+                                    );
                                 });
-                                ui.label(RichText::new(&entry.exe_name).weak().size(11.0));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(egui::Button::new("×")).on_hover_text("Remove app").clicked() {
-                                    want_remove = true;
-                                }
+                            },
+                        );
+                        // Status cell
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(status_w, 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let (txt, fg, bg) = if is_live {
+                                    (
+                                        "Broadcasting",
+                                        col(0x23, 0xa5, 0x5a),
+                                        egui::Color32::from_rgba_premultiplied(35, 165, 90, 45),
+                                    )
+                                } else if entry.mode == Mode::Allowed {
+                                    ("Saved", col(0xb5, 0xba, 0xc1), col(0x31, 0x33, 0x38))
+                                } else {
+                                    ("Idle", col(0x80, 0x84, 0x8e), col(0x31, 0x33, 0x38))
+                                };
+                                pill_frame(bg).show(ui, |ui| {
+                                    ui.label(RichText::new(txt).color(fg).strong().size(11.0));
+                                });
+                            },
+                        );
+                        // Broadcast cell (emerald toggle)
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(broadcast_w, 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
                                 let mut show = entry.mode == Mode::Allowed;
                                 if toggle_switch(ui, &mut show).clicked() {
                                     entry.mode = if show { Mode::Allowed } else { Mode::Blocked };
@@ -2042,20 +2390,65 @@ impl App {
                                     }
                                     changed = true;
                                 }
-                            });
-                        });
-                        let img_label = if entry.image_url.trim().is_empty()
-                            && entry.asset_key.trim().is_empty()
-                        {
-                            "Status details"
-                        } else {
-                            "Status details •"
-                        };
-                        egui::CollapsingHeader::new(img_label)
-                            .id_salt(format!("app-image-{}", entry.exe_name))
-                            .show(ui, |ui| {
+                            },
+                        );
+                        // Details cell (accordion trigger)
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(details_w, 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let exp_key = entry.exe_name.to_lowercase();
+                                let expanded =
+                                    self.expanded_apps.contains(&exp_key);
+                                let has_custom = !entry.details_text.trim().is_empty()
+                                    || !entry.state_text.trim().is_empty()
+                                    || !entry.image_url.trim().is_empty()
+                                    || !entry.asset_key.trim().is_empty();
+                                let label = format!(
+                                    "{} Status details{}",
+                                    if expanded { "v" } else { ">" },
+                                    if has_custom { " •" } else { "" }
+                                );
+                                if ui
+                                    .add_sized(
+                                        [details_w, 28.0],
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .color(col(0xb5, 0xba, 0xc1))
+                                                .size(12.0),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    if expanded {
+                                        self.expanded_apps.remove(&exp_key);
+                                    } else {
+                                        self.expanded_apps.insert(exp_key);
+                                    }
+                                }
+                            },
+                        );
+                        // Actions cell
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(actions_w, 40.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if ui.add(egui::Button::new("×")).on_hover_text("Remove app").clicked() {
+                                    want_remove = true;
+                                }
+                            },
+                        );
+                    });
+                        let expanded =
+                            self.expanded_apps.contains(&entry.exe_name.to_lowercase());
+                        if expanded {
+                            egui::Frame::default()
+                                .fill(col(0x11, 0x12, 0x14))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::same(10.0))
+                                .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label("Details:");
+                                    ui.label(RichText::new("Details:").color(col(0xb5, 0xba, 0xc1)).size(12.0));
                                     if ui
                                         .add(egui::TextEdit::singleline(&mut entry.details_text).desired_width(240.0).hint_text("Custom details line (optional)"))
                                         .changed()
@@ -2064,7 +2457,7 @@ impl App {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("State:");
+                                    ui.label(RichText::new("State:").color(col(0xb5, 0xba, 0xc1)).size(12.0));
                                     if ui
                                         .add(egui::TextEdit::singleline(&mut entry.state_text).desired_width(240.0).hint_text("Custom state line (optional)"))
                                         .changed()
@@ -2079,7 +2472,7 @@ impl App {
                                     changed = true;
                                 }
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("Image URL:");
+                                    ui.label(RichText::new("Image URL:").color(col(0xb5, 0xba, 0xc1)).size(12.0));
                                     if ui
                                         .add(egui::TextEdit::singleline(&mut entry.image_url).desired_width(240.0).hint_text("https://…jpg"))
                                         .changed()
@@ -2091,7 +2484,7 @@ impl App {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label("Asset key:");
+                                    ui.label(RichText::new("Asset key:").color(col(0xb5, 0xba, 0xc1)).size(12.0));
                                     if ui
                                         .add(egui::TextEdit::singleline(&mut entry.asset_key).desired_width(140.0).hint_text("portal art key"))
                                         .changed()
@@ -2111,7 +2504,7 @@ impl App {
                                     }
                                 });
                             });
-                    });
+                        }
                 }
                 if want_fetch {
                     fetch_exe =
@@ -2136,8 +2529,9 @@ impl App {
                 if want_file_upload {
                     file_upload_idx = Some(i);
                 }
-                ui.add_space(4.0);
+                ui.separator();
             }
+            });
         });
 
         if !self.config.apps.is_empty() && !any_visible {
@@ -2368,7 +2762,7 @@ impl App {
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Discord Application ID").strong());
+        section_heading(ui, "Discord Application ID");
         ui.label(RichText::new("Free ID from your own app at discord.com/developers/applications. This is NOT your password/token — the app never logs into Discord.").weak());
         ui.horizontal_wrapped(|ui| {
             // Always masked — never displayed in plain text. Leave empty
@@ -2379,7 +2773,15 @@ impl App {
                     .password(true)
                     .hint_text("Optional — blank uses the bundled default"),
             );
-            if ui.button("Save & Connect").clicked() {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Save & Connect").color(egui::Color32::WHITE),
+                    )
+                    .fill(col(0x58, 0x65, 0xf2)),
+                )
+                .clicked()
+            {
                 let id = self.client_id_input.trim().to_string();
                 if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
                     self.notice = Some("That doesn't look like an Application ID (digits only). Copy it from the Developer Portal's General Information page.".to_string());
@@ -2412,8 +2814,9 @@ impl App {
             });
 
         ui.add_space(8.0);
+        section_heading(ui, "Detection & Broadcast");
         let mut detect_browsers = self.config.detect_browsers_utilities;
-        if ui.checkbox(&mut detect_browsers, "Detect browsers & utilities").changed() {
+        if settings_toggle(ui, "Detect browsers & utilities", &mut detect_browsers) {
             self.config.detect_browsers_utilities = detect_browsers;
             self.save();
         }
@@ -2425,34 +2828,28 @@ impl App {
             );
         }
         let mut paused = self.config.paused;
-        if ui.checkbox(&mut paused, "Pause all Discord presence (tray menu has this too)").changed() {
+        if settings_toggle(ui, "Pause all presence", &mut paused) {
             self.set_paused(paused);
         }
         let mut ask = self.config.ask_before_show;
-        if ui.checkbox(&mut ask, "Ask first — confirm new games before showing them (recommended)").changed() {
+        if settings_toggle(ui, "Ask first for new games", &mut ask) {
             self.config.ask_before_show = ask;
             self.save();
         }
         let mut game_title = self.config.use_game_as_title;
-        if ui
-            .checkbox(&mut game_title, "Show game name as the big Discord title (instead of the app name “RPC”)")
-            .changed()
-        {
+        if settings_toggle(ui, "Game name as Discord title", &mut game_title) {
             self.config.use_game_as_title = game_title;
             self.save();
             self.resend_current();
         }
         let mut elapsed = self.config.show_elapsed;
-        if ui.checkbox(&mut elapsed, "Show elapsed time on Discord").changed() {
+        if settings_toggle(ui, "Show elapsed time", &mut elapsed) {
             self.config.show_elapsed = elapsed;
             self.save();
             self.resend_current();
         }
         let mut broadcast_running = self.config.broadcast_running_games;
-        if ui
-            .checkbox(&mut broadcast_running, "Broadcast ticked apps even when not focused")
-            .changed()
-        {
+        if settings_toggle(ui, "Broadcast even when not focused", &mut broadcast_running) {
             self.config.broadcast_running_games = broadcast_running;
             if broadcast_running {
                 // Mutually exclusive: broadcast-unfocused wins over blur-clear.
@@ -2461,10 +2858,7 @@ impl App {
             self.save();
         }
         let mut auto_upload = self.config.auto_upload_icon;
-        if ui
-            .checkbox(&mut auto_upload, "Auto-upload exe icon (catbox.moe) when a game has no thumbnail")
-            .changed()
-        {
+        if settings_toggle(ui, "Auto-upload exe icon if no thumbnail", &mut auto_upload) {
             self.config.auto_upload_icon = auto_upload;
             self.save();
         }
@@ -2477,16 +2871,14 @@ impl App {
                 self.save_deadline = Some(Instant::now() + Duration::from_millis(600));
             }
         });
+        section_heading(ui, "Behavior");
         let mut minimize = self.config.minimize_to_tray;
-        if ui.checkbox(&mut minimize, "Minimize to system tray on close").changed() {
+        if settings_toggle(ui, "Minimize to tray on close", &mut minimize) {
             self.config.minimize_to_tray = minimize;
             self.save();
         }
         let mut auto_clear = self.config.auto_clear_on_blur;
-        if ui
-            .checkbox(&mut auto_clear, "Auto-clear Discord status when app loses focus or closes")
-            .changed()
-        {
+        if settings_toggle(ui, "Auto-clear on focus loss", &mut auto_clear) {
             self.config.auto_clear_on_blur = auto_clear;
             if auto_clear {
                 // Mutually exclusive with broadcast-when-unfocused.
@@ -2495,7 +2887,7 @@ impl App {
             self.save();
         }
         let mut autostart = self.config.autostart;
-        if ui.checkbox(&mut autostart, "Start with Windows").changed() {
+        if settings_toggle(ui, "Start with Windows", &mut autostart) {
             match set_autostart(autostart) {
                 Ok(()) => {
                     self.config.autostart = autostart;
@@ -2515,7 +2907,7 @@ impl App {
             }
         }
         ui.add_space(8.0);
-        ui.label(RichText::new("Updates").strong());
+        section_heading(ui, "Updates");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!self.update_busy, egui::Button::new("Check for updates"))
@@ -2555,6 +2947,66 @@ impl App {
             ))
             .weak()
             .size(11.0),
+        );
+
+        ui.add_space(8.0);
+        section_heading(ui, "Browser Bridge (NHentai)");
+        let mut bridge_enabled = self.config.bridge_enabled;
+        if settings_toggle(ui, "Enable browser bridge", &mut bridge_enabled) {
+            self.config.bridge_enabled = bridge_enabled;
+            self.save();
+            self.refresh_bridge_snapshot();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Token:");
+            let token_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.bridge_token_input)
+                    .desired_width(220.0)
+                    .password(true)
+                    .hint_text("Optional shared token"),
+            );
+            if token_resp.changed() {
+                self.config.bridge_token = self.bridge_token_input.trim().to_string();
+                self.save();
+                self.refresh_bridge_snapshot();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Details line:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.config.bridge_details_template)
+                        .desired_width(240.0)
+                        .hint_text("Reading on NHentai"),
+                )
+                .changed()
+            {
+                self.save_deadline = Some(Instant::now() + Duration::from_millis(600));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("State line:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.config.bridge_state_template)
+                        .desired_width(240.0)
+                        .hint_text("{status}"),
+                )
+                .changed()
+            {
+                self.save_deadline = Some(Instant::now() + Duration::from_millis(600));
+            }
+        });
+        let mut bridge_elapsed = self.config.bridge_show_elapsed;
+        if settings_toggle(ui, "Show elapsed time", &mut bridge_elapsed) {
+            self.config.bridge_show_elapsed = bridge_elapsed;
+            self.save();
+            self.refresh_bridge_snapshot();
+        }
+        ui.label(
+            RichText::new("Chrome extension in the repo's extension/ folder (load unpacked). Localhost only (127.0.0.1:47822). Timed-out bridges clear after 30s.")
+                .weak()
+                .size(11.0),
         );
     }
 }
@@ -2596,6 +3048,12 @@ fn main() -> Result<(), eframe::Error> {
         return Ok(());
     }
 
+    // --tray (used by the Start-with-Windows entry): begin hidden in tray.
+    let start_hidden = args.iter().any(|a| a == "--tray" || a == "--hidden");
+
+    // --tray (used by the Start-with-Windows entry): begin hidden in tray.
+    let start_hidden = args.iter().any(|a| a == "--tray" || a == "--hidden");
+
     // Single-instance guard: hold a localhost port for the process lifetime.
     let listener = match TcpListener::bind("127.0.0.1:47821") {
         Ok(l) => l,
@@ -2609,6 +3067,8 @@ fn main() -> Result<(), eframe::Error> {
     let viewport = egui::ViewportBuilder::default()
         .with_title("Game RPC")
         .with_resizable(false)
+        .with_visible(!start_hidden)
+        .with_visible(!start_hidden)
         .with_inner_size([580.0, 650.0])
         .with_min_inner_size([430.0, 560.0])
         .with_icon(egui::IconData {
@@ -2623,7 +3083,7 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Game RPC",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, listener)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, listener, start_hidden)))),
     )
 }
 
