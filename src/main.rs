@@ -1849,7 +1849,7 @@ impl App {
             .frame(
                 egui::Frame::default()
                     .fill(col(0x11, 0x12, 0x14))
-                    .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+                    .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1869,7 +1869,7 @@ impl App {
                     } else {
                         format!("Tray running • {autodetect} • {active_rules} active rules")
                     };
-                    ui.label(RichText::new(footer_text).weak().size(11.0));
+                    ui.label(RichText::new(footer_text).weak().size(12.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("⚙").on_hover_text("Settings").clicked() {
                             self.show_settings = !self.show_settings;
@@ -2056,9 +2056,13 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add(
+                            .add_sized(
+                                [132.0, 34.0],
                                 egui::Button::new(
-                                    RichText::new("Always Allow").color(egui::Color32::WHITE),
+                                    RichText::new("Always Allow")
+                                        .color(egui::Color32::WHITE)
+                                        .strong()
+                                        .size(14.0),
                                 )
                                 .fill(col(0x58, 0x65, 0xf2)),
                             )
@@ -2076,7 +2080,15 @@ impl App {
                             self.pending_title.clear();
                             self.activate(&p);
                         }
-                        if ui.button("Show This Session").clicked() {
+                        if ui
+                            .add_sized(
+                                [168.0, 34.0],
+                                egui::Button::new(
+                                    RichText::new("Show This Session").size(14.0),
+                                ),
+                            )
+                            .clicked()
+                        {
                             let i = self.ensure_entry(&p, Mode::Ask);
                             let t = self.pending_title.trim().to_string();
                             if !t.is_empty() {
@@ -2087,7 +2099,13 @@ impl App {
                             self.pending_title.clear();
                             self.activate(&p);
                         }
-                        if ui.button("Ignore Once").clicked() {
+                        if ui
+                            .add_sized(
+                                [118.0, 34.0],
+                                egui::Button::new(RichText::new("Ignore Once").size(14.0)),
+                            )
+                            .clicked()
+                        {
                             // Still list it (off / Ask) so the user can
                             // turn it on later from the Managed list.
                             self.ensure_entry(&p, Mode::Ask);
@@ -2096,9 +2114,13 @@ impl App {
                             self.pending = None;
                         }
                         if ui
-                            .add(
+                            .add_sized(
+                                [84.0, 34.0],
                                 egui::Button::new(
-                                    RichText::new("Block").color(egui::Color32::WHITE),
+                                    RichText::new("Block")
+                                        .color(egui::Color32::WHITE)
+                                        .strong()
+                                        .size(14.0),
                                 )
                                 .fill(col(0xda, 0x37, 0x3c)),
                             )
@@ -2277,16 +2299,21 @@ impl App {
                 let broadcast_w = 52.0f32;
                 let details_w = 126.0f32;
                 let actions_w = 30.0f32;
-                let app_w = (total_w - status_w - broadcast_w - details_w - actions_w - 40.0)
+                let exec_w = if total_w > 560.0 { 130.0f32 } else { 0.0f32 };
+                let app_w = (total_w - exec_w - status_w - broadcast_w - details_w - actions_w - 40.0)
                     .max(150.0);
                 ui.horizontal(|ui| {
-                    for (label, w) in [
-                        ("App / Game", app_w),
+                    let mut cols: Vec<(&str, f32)> = vec![("App / Game", app_w)];
+                    if exec_w > 0.0 {
+                        cols.push(("Executable", exec_w));
+                    }
+                    cols.extend([
                         ("Status", status_w),
                         ("Broadcast", broadcast_w),
                         ("Details", details_w),
                         ("Actions", actions_w),
-                    ] {
+                    ]);
+                    for (label, w) in cols {
                         ui.allocate_ui_with_layout(
                             egui::vec2(w, 18.0),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -2335,25 +2362,32 @@ impl App {
                                     ui.add(egui::Image::from_texture(egui::load::SizedTexture { id: tex.id(), size: tex.size_vec2() }).fit_to_exact_size(egui::vec2(32.0, 32.0)));
                                 }
                                 ui.vertical(|ui| {
-                                    let title_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut entry.display_name)
-                                            .desired_width((app_w - 44.0).max(90.0))
-                                            .font(egui::FontId::proportional(15.0))
-                                            .hint_text("Title"),
+                                    let title_resp = ui.label(
+                                        RichText::new(if entry.display_name.trim().is_empty() {
+                                            entry.exe_name.clone()
+                                        } else {
+                                            entry.display_name.clone()
+                                        })
+                                        .strong()
+                                        .color(col(0xf2, 0xf3, 0xf5))
+                                        .size(15.0),
                                     );
-                                    let title_changed = title_resp.changed();
                                     title_resp.on_hover_text(format!("{}\n{}", entry.exe_name, entry.exe_path));
-                                    if title_changed {
-                                        changed_text = true;
-                                    }
                                     ui.label(
                                         RichText::new(&entry.exe_name)
                                             .color(col(0x80, 0x84, 0x8e))
-                                            .size(11.0),
+                                            .size(12.0),
                                     );
                                 });
                             },
                         );
+                        // Executable spacer cell (exe name sits under the title)
+                        if exec_w > 0.0 {
+                            ui.allocate_exact_size(
+                                egui::vec2(exec_w, 40.0),
+                                egui::Sense::hover(),
+                            );
+                        }
                         // Status cell
                         ui.allocate_ui_with_layout(
                             egui::vec2(status_w, 40.0),
@@ -2416,7 +2450,8 @@ impl App {
                                             RichText::new(label)
                                                 .color(col(0xb5, 0xba, 0xc1))
                                                 .size(12.0),
-                                        ),
+                                        )
+                                        .frame(false),
                                     )
                                     .clicked()
                                 {
@@ -2433,7 +2468,7 @@ impl App {
                             egui::vec2(actions_w, 40.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                if ui.add(egui::Button::new("×")).on_hover_text("Remove app").clicked() {
+                                if ui.add(egui::Button::new("×").frame(false)).on_hover_text("Remove app").clicked() {
                                     want_remove = true;
                                 }
                             },
@@ -2447,6 +2482,15 @@ impl App {
                                 .rounding(egui::Rounding::same(8.0))
                                 .inner_margin(egui::Margin::same(10.0))
                                 .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Title:").color(col(0xb5, 0xba, 0xc1)).size(12.0));
+                                    if ui
+                                        .add(egui::TextEdit::singleline(&mut entry.display_name).desired_width(240.0).hint_text("Title"))
+                                        .changed()
+                                    {
+                                        changed_text = true;
+                                    }
+                                });
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Details:").color(col(0xb5, 0xba, 0xc1)).size(12.0));
                                     if ui
@@ -3069,7 +3113,7 @@ fn main() -> Result<(), eframe::Error> {
         .with_resizable(false)
         .with_visible(!start_hidden)
         .with_visible(!start_hidden)
-        .with_inner_size([580.0, 650.0])
+        .with_inner_size([780.0, 700.0])
         .with_min_inner_size([430.0, 560.0])
         .with_icon(egui::IconData {
             rgba,
