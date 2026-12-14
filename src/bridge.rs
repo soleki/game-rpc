@@ -11,6 +11,7 @@ use std::time::Duration;
 pub struct BridgeEvent {
     pub title: String,
     pub status: String,
+    pub image: String,
     pub clear: bool,
     pub token: String,
 }
@@ -19,7 +20,7 @@ const ADDR: &str = "127.0.0.1:47822";
 
 fn respond(stream: &mut TcpStream, code: u16, body: &str) {
     let resp = format!(
-        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -98,9 +99,16 @@ fn handle_client(mut stream: TcpStream, tx: &Sender<BridgeEvent>) {
     let ev = BridgeEvent {
         title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         status: v.get("status").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        image: v.get("image").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         clear: v.get("clear").and_then(|x| x.as_bool()).unwrap_or(false),
         token: v.get("token").and_then(|x| x.as_str()).unwrap_or("").to_string(),
     };
+    crate::tray_log(&format!(
+        "bridge req: title='{}' clear={} image='{}'",
+        ev.title.chars().take(80).collect::<String>(),
+        ev.clear,
+        ev.image.chars().take(120).collect::<String>()
+    ));
     let _ = tx.send(ev);
     respond(&mut stream, 200, "{\"ok\":true}");
 }

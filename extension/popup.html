@@ -8,19 +8,27 @@
       label { font-size: 12px; color: #b5bac1; }
       input[type="password"] { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 6px; background: #111214; color: #dbdee1; border: 1px solid #3f4147; border-radius: 6px; }
       p { color: #b5bac1; font-size: 12px; line-height: 1.45; }
+      #thumb { width: 100%; max-height: 150px; object-fit: cover; border-radius: 6px; display: none; margin-bottom: 8px; }
+      #nowTitle { font-size: 13px; font-weight: 600; color: #f2f3f5; line-height: 1.35; }
+      #nowStatus { font-size: 12px; color: #b5bac1; margin-top: 2px; }
+      #pauseBtn { width: 100%; padding: 7px; margin: 10px 0 4px; background: #2b2d31; color: #dbdee1; border: 1px solid #3f4147; border-radius: 6px; cursor: pointer; }
+      #pauseBtn:hover { background: #313338; }
     </style>
   </head>
   <body>
     <h3>GameRPC NHentai Bridge</h3>
-    <label><input type="checkbox" id="enabled" /> Enabled</label>
+    <img id="thumb" alt="" />
+    <div id="nowTitle">Nothing broadcasting yet</div>
+    <div id="nowStatus">Open a gallery or reader page on nhentai.net</div>
+    <button id="pauseBtn">Pause broadcast</button>
     <div style="margin-top: 10px">
-      <label for="token">Bridge token (only if set in GameRPC Settings)</label>
-      <input id="token" type="password" placeholder="Optional" />
+      <label>Bridge token (only if set in GameRPC Settings)
+        <input id="token" type="password" placeholder="Optional" />
+      </label>
     </div>
     <p>
-      Open a gallery or reader page on nhentai.net — its title and reading
-      progress appear on your Discord status via GameRPC. Everything stays
-      between this browser and the app on your own PC (127.0.0.1).
+      Your Discord status comes from this browser via GameRPC on your own PC
+      (127.0.0.1). Pause stops it right away; resume re-sends the current page.
     </p>
     <script src="popup.js"></script>
   </body>

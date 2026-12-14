@@ -3,7 +3,7 @@
   "name": "GameRPC NHentai Bridge",
   "version": "1.0.0",
   "description": "Sends the NHentai title and reading progress you are viewing to GameRPC for Discord Rich Presence.",
-  "permissions": ["storage"],
+  "permissions": ["storage", "scripting"],
   "host_permissions": [
     "https://nhentai.net/*",
     "http://127.0.0.1:47822/*"
