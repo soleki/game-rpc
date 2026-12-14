@@ -58,13 +58,8 @@ pub(crate) fn proxied_image_url(url: &str) -> String {
             );
         }
     }
-    // NHentai CDN covers (bridge thumbnails): route via Weserv too, so
-    // Discord's fetcher never trips NHentai's bot checks on i.nhentai.net.
-    if let Some(rest) = url.strip_prefix("https://i.nhentai.net/") {
-        return format!(
-            "https://images.weserv.nl/?url=ssl:i.nhentai.net/{rest}&w=512&output=jpg"
-        );
-    }
+    // NHentai CDN covers go direct: Weserv proxies reject some
+    // NHentai CDN URLs (400), while Discord fetches them fine direct.
     url.to_string()
 }
 
@@ -139,7 +134,7 @@ fn default_bridge_details() -> String {
 }
 
 fn default_bridge_state() -> String {
-    "Reading".to_string()
+    "Reading · {status}".to_string()
 }
 
 fn default_true() -> bool {
@@ -347,7 +342,7 @@ mod tests {
         assert!(cfg.custom_status.is_none());
         assert!(cfg.bridge_enabled);
         assert_eq!(cfg.bridge_details_template, "");
-        assert_eq!(cfg.bridge_state_template, "Reading");
+        assert_eq!(cfg.bridge_state_template, "Reading · {status}");
         assert!(cfg.bridge_show_elapsed);
         assert_eq!(cfg.effective_client_id(), "1581292495793557616");
     }

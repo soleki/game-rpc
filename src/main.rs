@@ -462,6 +462,7 @@ struct BridgeShared {
     title: String,
     status: String,
     image: String,
+    url: String,
     last_at: Option<Instant>,
 }
 
@@ -538,6 +539,7 @@ fn process_bridge_event(
         sh.title = title;
         sh.status = ev.status.clone();
         sh.image = ev.image.clone();
+        sh.url = gallery_url(&ev.url);
         drop(sh);
         tray_log("bridge event suppressed (NHentai stopped in app)");
         return;
@@ -551,15 +553,25 @@ fn process_bridge_event(
     sh.title = title.clone();
     sh.status = ev.status.clone();
     sh.image = ev.image.clone();
+    sh.url = gallery_url(&ev.url);
     sh.started_secs = started;
     sh.last_at = Some(Instant::now());
+    let link = sh.url.clone();
     drop(sh);
+    // "Reading" is already in the state template ("Reading · {status}");
+    // don't duplicate it when the extension reports it as the status.
+    let status_tpl = if ev.status == "Reading" {
+        String::new()
+    } else {
+        ev.status.clone()
+    };
     let apply_tpl = |tpl: &str| -> String {
-        if tpl.contains("{status}") {
-            tpl.replace("{status}", &ev.status)
+        let s = if tpl.contains("{status}") {
+            tpl.replace("{status}", &status_tpl)
         } else {
             tpl.trim().to_string()
-        }
+        };
+        s.trim().trim_end_matches('·').trim().to_string()
     };
     // Text is just the bold title (activity name); details/state lines
     // only appear if the user filled in templates in Settings.
@@ -581,17 +593,45 @@ fn process_bridge_event(
         None
     };
     let _ = discord_tx.send(DiscordCmd::Set(PresenceData {
-        kind: discord::PresenceKind::Playing,
+        kind: discord::PresenceKind::Watching,
         name: Some(title.clone()),
         details,
         state,
         large_image,
         small_image: None,
         large_text: title.clone(),
+        link_url: if link.is_empty() {
+            None
+        } else {
+            Some(link.clone())
+        },
+        buttons: if link.is_empty() {
+            Vec::new()
+        } else {
+            vec![("View on NHentai".to_string(), link)]
+        },
         watch: None,
         start_secs: if cfg.show_elapsed { started } else { 0 },
     }));
     tray_log(&format!("bridge presence: {title} | {}", ev.status));
+}
+
+/// Normalize a reported NHentai page URL to the gallery URL
+/// (https://nhentai.net/g/<id>/) for the activity button link.
+fn gallery_url(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(idx) = raw.find("/g/") {
+        let rest = &raw[idx + 3..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("https://nhentai.net/g/{digits}/");
+        }
+    }
+    if raw.starts_with("http") {
+        raw.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Direct cover URL for the Managed list row thumbnail. (Weserv
@@ -960,12 +1000,16 @@ impl App {
                             .unwrap_or_else(|e| e.into_inner());
                         if sh.active {
                             if let Some(t) = sh.last_at {
-                                if t.elapsed() > Duration::from_secs(30) {
+                                // Safety backstop only: the extension heartbeats
+                                // every 15s while the tab is open, and sends an
+                                // explicit clear on tab close — so this fires
+                                // only if the browser/extension dies silently.
+                                if t.elapsed() > Duration::from_secs(180) {
                                     sh.active = false;
                                     sh.last_at = None;
                                     drop(sh);
                                     tray_log(
-                                        "bridge timed out (30s no events), clearing",
+                                        "bridge timed out (180s no events), clearing",
                                     );
                                     let _ =
                                         discord_tx_thread.send(DiscordCmd::Clear);
@@ -1323,6 +1367,8 @@ impl App {
             large_image,
             small_image,
             large_text: display.clone(),
+            buttons: Vec::new(),
+            link_url: None,
             watch,
             start_secs: if elapsed_on { started_secs } else { 0 },
         }));
@@ -1408,6 +1454,8 @@ impl App {
             large_image: large_image.clone(),
             small_image,
             large_text: title.clone(),
+            buttons: Vec::new(),
+            link_url: None,
             watch: None,
             start_secs: if f.show_elapsed { started } else { 0 },
         }));
@@ -1539,7 +1587,7 @@ impl App {
     /// Resume NHentai broadcasting after a stop from the Managed list:
     /// re-publish the last stored bridge presence immediately.
     fn resume_bridge(&mut self) {
-        let (title, status, image, started) = {
+        let (title, status, image, link, started) = {
             let mut sh = self
                 .bridge_shared
                 .lock()
@@ -1549,6 +1597,7 @@ impl App {
                 sh.title.clone(),
                 sh.status.clone(),
                 sh.image.clone(),
+                sh.url.clone(),
                 sh.started_secs,
             )
         };
@@ -1556,12 +1605,18 @@ impl App {
         if title.is_empty() || self.custom_active {
             return;
         }
+        let status_tpl = if status == "Reading" {
+            String::new()
+        } else {
+            status.clone()
+        };
         let apply = |tpl: &str| -> String {
-            if tpl.contains("{status}") {
-                tpl.replace("{status}", &status)
+            let s = if tpl.contains("{status}") {
+                tpl.replace("{status}", &status_tpl)
             } else {
                 tpl.trim().to_string()
-            }
+            };
+            s.trim().trim_end_matches('·').trim().to_string()
         };
         let details_s = apply(&self.config.bridge_details_template);
         let state_s = apply(&self.config.bridge_state_template);
@@ -1580,7 +1635,7 @@ impl App {
             None
         };
         let _ = self.discord_tx.send(DiscordCmd::Set(PresenceData {
-            kind: discord::PresenceKind::Playing,
+            kind: discord::PresenceKind::Watching,
             name: Some(title.clone()),
             details: if details_s.is_empty() {
                 None
@@ -1595,6 +1650,16 @@ impl App {
             large_image,
             small_image: None,
             large_text: title.clone(),
+            link_url: if link.is_empty() {
+                None
+            } else {
+                Some(link.clone())
+            },
+            buttons: if link.is_empty() {
+                Vec::new()
+            } else {
+                vec![("View on NHentai".to_string(), link)]
+            },
             watch: None,
             start_secs: if self.config.bridge_show_elapsed {
                 started

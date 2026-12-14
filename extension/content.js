@@ -4,6 +4,7 @@
   if (window.__gamerpcNhentaiBridge) return; // double-injection guard
   window.__gamerpcNhentaiBridge = true;
   let lastSent = "";
+  let lastSentAt = 0;
   let cachedToken = "";
   let enabled = true;
 
@@ -44,7 +45,8 @@
       prev = s;
       s = s.replace(/^\[[^\]]*\]\s*/, "").replace(/^\([^)]*\)\s*/, "");
     } while (s !== prev);
-    return s.trim() || t;
+    const cleaned = s.trim().replace(/\s*-\s*Page\s*\d+\s*$/i, "").trim();
+    return cleaned || t;
   }
   function domTitle() {
     const h =
@@ -67,19 +69,47 @@
       .replace(/\s*»\s*NHentai.*$/i, "")
       .replace(/\s*-\s*NHentai$/i, "")
       .trim();
-    return t && t.toLowerCase() !== "nhentai" ? t : "";
+    return t && t.toLowerCase() !== "nhentai" ? stripNhentaiTitle(t) : "";
   }
-  function pageImage() {
-    const og = document.querySelector('meta[property="og:image"]');
-    if (og && og.content) return og.content;
-    const img =
-      document.querySelector("#cover img") || document.querySelector("img.cover");
-    return img && img.src ? img.src : "";
+  function pageImage(id) {
+    const key = "gamerpc-cover-" + id;
+    let saved = "";
+    try { saved = localStorage.getItem(key) || ""; } catch (e) {}
+    let found = "";
+    const metas = [
+      document.querySelector('meta[property="og:image"]'),
+      document.querySelector('meta[name="twitter:image"]'),
+      document.querySelector('link[rel="image_src"]'),
+    ];
+    for (const m of metas) {
+      const v = m && (m.content || m.href);
+      if (v && v.indexOf("/galleries/") >= 0) { found = v; break; }
+    }
+    if (!found) {
+      const img =
+        document.querySelector("#cover img") ||
+        document.querySelector("img.cover") ||
+        document.querySelector(".gallery-info img");
+      found = img && img.src ? img.src : "";
+    }
+    const apiCover = (apiCache[id] && apiCache[id].cover) || "";
+    let chosen = "";
+    if (found && found.indexOf("cover") >= 0) chosen = found;
+    else if (apiCover) chosen = apiCover;
+    else if (saved) chosen = saved;
+    else chosen = found;
+    if (chosen && chosen.indexOf("cover") >= 0) {
+      try { localStorage.setItem(key, chosen); } catch (e) {}
+    }
+    return chosen;
   }
   function domTotalPages() {
     const txt = document.body ? document.body.innerText : "";
-    const m = txt.match(/(\d+)\s*pages/i);
-    return m ? parseInt(m[1], 10) : 0;
+    const m =
+      txt.match(/(\d+)\s*pages/i) ||
+      txt.match(/pages\s*[:#-]?\s*(\d+)/i) ||
+      txt.match(/(\d+)\s*\/\s*(\d+)/); // reader counter "1 / 24"
+    return m ? parseInt(m[m.length - 1], 10) : 0;
   }
 
   const apiCache = {};
@@ -87,7 +117,7 @@
     if (id in apiCache) return apiCache[id];
     try {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 5000);
+      const timer = setTimeout(() => ctrl.abort(), 3000);
       let r;
       try {
         r = await fetch("https://nhentai.net/api/gallery/" + id, {
@@ -99,17 +129,52 @@
       }
       if (!r.ok) throw new Error("http " + r.status);
       const j = await r.json();
+      let cover = "";
+      const cov = j.images && j.images.cover;
+      if (cov) {
+        if (cov.url) cover = cov.url;
+        else if (j.media_id && cov.t) {
+          const ext = { j: "jpg", p: "png", g: "gif" }[cov.t] || "jpg";
+          cover = "https://i.nhentai.net/galleries/" + j.media_id + "/cover." + ext;
+        }
+      }
       const info = {
         title:
           (j.title && (j.title.english || j.title.japanese || j.title.pretty)) || "",
         total: j.num_pages || 0,
+        cover,
       };
       apiCache[id] = info;
       return info;
     } catch (e) {
-      apiCache[id] = { title: "", total: 0 };
-      return apiCache[id];
+      // Don't cache failures: the next tick retries (APIs hiccup).
+      return { title: "", total: 0 };
     }
+  }
+
+  // Reliable page total: fetch the gallery page (same-origin) and read
+  // its info box. Runs in the background; result is cached in memory
+  // and localStorage so reader pages show "1/200" from the first tick.
+  const totalPending = {};
+  function fetchGalleryTotal(id) {
+    if ((apiCache[id] && apiCache[id].total) || totalPending[id]) return;
+    totalPending[id] = true;
+    fetch("https://nhentai.net/g/" + id + "/")
+      .then((r) => (r.ok ? r.text() : ""))
+      .then((html) => {
+        if (!html) return;
+        const m =
+          html.match(/(\d+)\s*pages/i) || html.match(/pages\s*[:#-]?\s*(\d+)/i);
+        if (m) {
+          const total = parseInt(m[m.length - 1], 10);
+          if (total > 0) {
+            apiCache[id] = { ...(apiCache[id] || { title: "", cover: "" }), total };
+            try { localStorage.setItem("gamerpc-total-" + id, String(total)); } catch (e) {}
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => { delete totalPending[id]; });
   }
 
   async function collect() {
@@ -117,31 +182,69 @@
     if (!id) return null;
     let title = domTitle();
     let total = domTotalPages();
+    if (!total) {
+      try { total = parseInt(localStorage.getItem("gamerpc-total-" + id) || "0", 10) || 0; } catch (e) {}
+    }
+    if (!total && apiCache[id] && apiCache[id].total) total = apiCache[id].total;
+    if (total) {
+      try { localStorage.setItem("gamerpc-total-" + id, String(total)); } catch (e) {}
+    } else {
+      fetchGalleryTotal(id);
+    }
     if (!title || !total) {
-      const info = await apiInfo(id);
-      if (!title) title = info.title;
-      if (!total) total = info.total;
+      const pr = apiInfo(id);
+      if (!title) {
+        // Title unknown: wait for the API (bounded by its 3s timeout).
+        const info = await pr;
+        title = info.title;
+        if (!total) total = info.total;
+      } else {
+        // Title known: don't block sending on the page total. The API
+        // result lands in apiCache and the next tick picks it up.
+        pr.then((info) => {
+          if (info && info.total) apiCache[id] = info;
+        });
+        if (!total && apiCache[id] && apiCache[id].total) total = apiCache[id].total;
+      }
     }
     if (!title) return null;
     const page = pageNum();
     const status = page > 0
-      ? "Page " + page + (total ? " of " + total : "")
+      ? page + (total ? "/" + total : "")
       : total
         ? total + " pages"
         : "Reading";
-    return { title, status, url: location.href, image: pageImage() };
+    return {
+      title,
+      status,
+      url: "https://nhentai.net/g/" + id + "/",
+      image: pageImage(id),
+    };
   }
 
   async function tick() {
     if (!enabled) return;
     const p = await collect();
-    if (!p) return;
+    if (!p) {
+      // Left the gallery (SPA back/home navigation): clear once.
+      if (lastSent) {
+        lastSent = "";
+        lastSentAt = 0;
+        try { chrome.runtime.sendMessage({ type: "bridge:clear" }); } catch (e) {}
+      }
+      return;
+    }
     const key = p.title + "|" + p.status + "|" + (p.image || "");
-    if (key === lastSent) return;
+    // Heartbeat: re-send the unchanged presence every 15s so the app
+    // never times it out while this tab stays open. Changed title/
+    // status/image still sends immediately.
+    const now = Date.now();
+    if (key === lastSent && now - lastSentAt < 15000) return;
     lastSent = key;
+    lastSentAt = now;
     try {
       chrome.runtime.sendMessage({ type: "bridge:presence", payload: p });
-    } catch (e) { /* background asleep: next tick retries via changed key guard reset below */ lastSent = ""; }
+    } catch (e) { /* background asleep: next tick retries via changed key guard reset below */ lastSent = ""; lastSentAt = 0; }
   }
 
   tick();
@@ -154,6 +257,14 @@
         "http://127.0.0.1:47822/presence",
         new Blob([payload], { type: "text/plain" })
       );
+      // Belt-and-suspenders: keepalive fetch straight to the bridge
+      // (the runtime message below is the primary path).
+      fetch("http://127.0.0.1:47822/presence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        keepalive: true,
+      }).catch(() => {});
     } catch (e) {}
     try { chrome.runtime.sendMessage({ type: "bridge:clear" }); } catch (e) {}
   }, { capture: true });

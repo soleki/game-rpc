@@ -12,6 +12,7 @@ pub struct BridgeEvent {
     pub title: String,
     pub status: String,
     pub image: String,
+    pub url: String,
     pub clear: bool,
     pub token: String,
 }
@@ -100,14 +101,16 @@ fn handle_client(mut stream: TcpStream, tx: &Sender<BridgeEvent>) {
         title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         status: v.get("status").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         image: v.get("image").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        url: v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         clear: v.get("clear").and_then(|x| x.as_bool()).unwrap_or(false),
         token: v.get("token").and_then(|x| x.as_str()).unwrap_or("").to_string(),
     };
     crate::tray_log(&format!(
-        "bridge req: title='{}' clear={} image='{}'",
+        "bridge req: title='{}' clear={} image='{}' url='{}'",
         ev.title.chars().take(80).collect::<String>(),
         ev.clear,
-        ev.image.chars().take(120).collect::<String>()
+        ev.image.chars().take(120).collect::<String>(),
+        ev.url.chars().take(80).collect::<String>()
     ));
     let _ = tx.send(ev);
     respond(&mut stream, 200, "{\"ok\":true}");

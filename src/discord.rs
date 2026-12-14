@@ -3,7 +3,7 @@
 //! No login / token involved — local IPC to the running Discord desktop app.
 
 use discord_rich_presence::{
-    activity::{Activity, ActivityType, Assets, StatusDisplayType, Timestamps},
+    activity::{Activity, ActivityType, Assets, Button, StatusDisplayType, Timestamps},
     DiscordIpc, DiscordIpcClient,
 };
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -53,6 +53,10 @@ pub struct PresenceData {
     /// is paused. None for manual custom statuses.
     pub watch: Option<(u32, String)>,
     pub large_text: String,
+    /// Clickable activity buttons (label, url); max 2 shown by Discord.
+    pub buttons: Vec<(String, String)>,
+    /// URL attached to the name (bold title) line itself, when set.
+    pub link_url: Option<String>,
     pub start_secs: i64,
 }
 
@@ -92,6 +96,11 @@ fn build_activity(p: &PresenceData) -> Activity<'_> {
             act = act
                 .name(name.as_str())
                 .status_display_type(StatusDisplayType::Name);
+            if let Some(u) = &p.link_url {
+                if !u.is_empty() {
+                    act = act.name_url(u.as_str());
+                }
+            }
         }
     }
     if let Some(details) = &p.details {
@@ -126,6 +135,14 @@ fn build_activity(p: &PresenceData) -> Activity<'_> {
             }
         }
         act = act.assets(assets);
+    }
+    if !p.buttons.is_empty() {
+        act = act.buttons(
+            p.buttons
+                .iter()
+                .map(|(label, url)| Button::new(label.as_str(), url.as_str()))
+                .collect(),
+        );
     }
     act
 }
@@ -238,11 +255,20 @@ pub fn spawn(rx: Receiver<DiscordCmd>, status: SharedStatus) -> std::thread::Joi
             if let Some(c) = client.as_mut() {
                 if desired != applied {
                     match &desired {
-                        Some(p) => match c.set_activity(build_activity(p)) {
-                            Ok(()) => applied = desired.clone(),
-                            Err(e) => {
-                                set_status(&status, DiscordStatus::Disconnected(format!("{e:?}")));
-                                client = None;
+                        Some(p) => {
+                            let act = build_activity(p);
+                            if p.link_url.is_some() {
+                                crate::tray_log(&format!(
+                                    "activity payload: {}",
+                                    serde_json::to_string(&act).unwrap_or_default()
+                                ));
+                            }
+                            match c.set_activity(act) {
+                                Ok(()) => applied = desired.clone(),
+                                Err(e) => {
+                                    set_status(&status, DiscordStatus::Disconnected(format!("{e:?}")));
+                                    client = None;
+                                }
                             }
                         },
                         None => applied = None,
@@ -255,4 +281,30 @@ pub fn spawn(rx: Receiver<DiscordCmd>, status: SharedStatus) -> std::thread::Joi
             let _ = c.close();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn name_url_serialized_when_link_set() {
+        let p = super::PresenceData {
+            kind: super::PresenceKind::Watching,
+            name: Some("Some Title".to_string()),
+            details: None,
+            state: Some("Reading · 1/24".to_string()),
+            large_image: None,
+            small_image: None,
+            large_text: String::new(),
+            buttons: Vec::new(),
+            link_url: Some("https://nhentai.net/g/4401299/".to_string()),
+            watch: None,
+            start_secs: 0,
+        };
+        let act = super::build_activity(&p);
+        let j = serde_json::to_string(&act).unwrap();
+        assert!(
+            j.contains("\"name_url\":\"https://nhentai.net/g/4401299/\""),
+            "payload: {j}"
+        );
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "game-rpc"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Lightweight tray app: shows any foreground game/app as Discord Rich Presence (no login needed)"
 
@@ -27,6 +27,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }
+
+[patch.crates-io]
+# Vendored discord-rich-presence with Activity::name_url added (title links).
+discord-rich-presence = { path = "vendor/discord-rich-presence" }
 
 [profile.release]
 opt-level = 3
