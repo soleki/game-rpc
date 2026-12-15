@@ -56,7 +56,15 @@ pub struct PresenceData {
     /// Clickable activity buttons (label, url); max 2 shown by Discord.
     pub buttons: Vec<(String, String)>,
     /// URL attached to the name (bold title) line itself, when set.
+    /// Also applied as details_url/large_url in build_activity
+    /// (the fields Discord actually honors for links).
     pub link_url: Option<String>,
+    /// URL for the state line only (e.g. current NHentai page), when set.
+    /// Falls back to link_url for state_url when unset.
+    pub state_link_url: Option<String>,
+    /// Render `details` as the main status line (StatusDisplayType::Details),
+    /// like Wave Tune's song title — makes details_url underline/click work.
+    pub use_details_display: bool,
     pub start_secs: i64,
 }
 
@@ -91,16 +99,33 @@ fn build_activity(p: &PresenceData) -> Activity<'_> {
         PresenceKind::Watching => ActivityType::Watching,
         PresenceKind::Competing => ActivityType::Competing,
     });
-    if let Some(name) = &p.name {
+    if p.use_details_display {
+        act = act.status_display_type(StatusDisplayType::Details);
+        if let Some(name) = &p.name {
+            if !name.is_empty() {
+                act = act.name(name.as_str());
+            }
+        }
+    } else if let Some(name) = &p.name {
         if !name.is_empty() {
             act = act
                 .name(name.as_str())
                 .status_display_type(StatusDisplayType::Name);
-            if let Some(u) = &p.link_url {
-                if !u.is_empty() {
-                    act = act.name_url(u.as_str());
-                }
-            }
+        }
+    }
+    if let Some(u) = &p.link_url {
+        if !u.is_empty() {
+            act = act.name_url(u.as_str()).details_url(u.as_str());
+        }
+    }
+    let state_link = p
+        .state_link_url
+        .as_ref()
+        .filter(|s| !s.is_empty())
+        .or(p.link_url.as_ref().filter(|s| !s.is_empty()));
+    if let Some(u) = state_link {
+        if p.state.is_some() {
+            act = act.state_url(u.as_str());
         }
     }
     if let Some(details) = &p.details {
@@ -132,6 +157,13 @@ fn build_activity(p: &PresenceData) -> Activity<'_> {
                 assets = assets
                     .small_image(img.as_str())
                     .small_text(p.large_text.as_str());
+            }
+        }
+        if has_large {
+            if let Some(u) = &p.link_url {
+                if !u.is_empty() {
+                    assets = assets.large_url(u.as_str());
+                }
             }
         }
         act = act.assets(assets);
@@ -297,6 +329,8 @@ mod tests {
             large_text: String::new(),
             buttons: Vec::new(),
             link_url: Some("https://nhentai.net/g/4401299/".to_string()),
+            state_link_url: Some("https://nhentai.net/g/4401299/3/".to_string()),
+            use_details_display: true,
             watch: None,
             start_secs: 0,
         };
@@ -306,5 +340,14 @@ mod tests {
             j.contains("\"name_url\":\"https://nhentai.net/g/4401299/\""),
             "payload: {j}"
         );
+        assert!(
+            j.contains("\"details_url\":\"https://nhentai.net/g/4401299/\""),
+            "payload: {j}"
+        );
+        assert!(
+            j.contains("\"state_url\":\"https://nhentai.net/g/4401299/3/\""),
+            "payload: {j}"
+        );
+        assert!(j.contains("\"status_display_type\":2"), "payload: {j}");
     }
 }

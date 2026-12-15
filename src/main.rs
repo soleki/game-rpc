@@ -463,6 +463,7 @@ struct BridgeShared {
     status: String,
     image: String,
     url: String,
+    page_url: String,
     last_at: Option<Instant>,
 }
 
@@ -530,6 +531,7 @@ fn process_bridge_event(
     if title.is_empty() || sh.custom_active {
         return;
     }
+    let (gallery_link, page_link) = nhentai_links(&ev.url);
     if sh.stopped {
         // Broadcast stopped from the app: track the latest title/status/
         // image for the Managed list row, but publish nothing.
@@ -539,7 +541,8 @@ fn process_bridge_event(
         sh.title = title;
         sh.status = ev.status.clone();
         sh.image = ev.image.clone();
-        sh.url = gallery_url(&ev.url);
+        sh.url = gallery_link;
+        sh.page_url = page_link;
         drop(sh);
         tray_log("bridge event suppressed (NHentai stopped in app)");
         return;
@@ -553,10 +556,12 @@ fn process_bridge_event(
     sh.title = title.clone();
     sh.status = ev.status.clone();
     sh.image = ev.image.clone();
-    sh.url = gallery_url(&ev.url);
+    sh.url = gallery_link.clone();
+    sh.page_url = page_link.clone();
     sh.started_secs = started;
     sh.last_at = Some(Instant::now());
-    let link = sh.url.clone();
+    let link = gallery_link;
+    let state_link = page_link;
     drop(sh);
     // "Reading" is already in the state template ("Reading · {status}");
     // don't duplicate it when the extension reports it as the status.
@@ -573,11 +578,12 @@ fn process_bridge_event(
         };
         s.trim().trim_end_matches('·').trim().to_string()
     };
-    // Text is just the bold title (activity name); details/state lines
-    // only appear if the user filled in templates in Settings.
+    // Wave Tune layout: the title goes in `details` with details_url
+    // (link_url) so Discord renders it as the main line, underlined and
+    // clickable on hover. A custom details template still wins when set.
     let details_s = apply_tpl(&cfg.details_template);
     let details = if details_s.is_empty() {
-        None
+        Some(title.clone())
     } else {
         Some(details_s)
     };
@@ -594,16 +600,22 @@ fn process_bridge_event(
     };
     let _ = discord_tx.send(DiscordCmd::Set(PresenceData {
         kind: discord::PresenceKind::Watching,
-        name: Some(title.clone()),
+        name: Some("NHentai".to_string()),
         details,
         state,
         large_image,
         small_image: None,
         large_text: title.clone(),
+        use_details_display: true,
         link_url: if link.is_empty() {
             None
         } else {
             Some(link.clone())
+        },
+        state_link_url: if state_link.is_empty() {
+            None
+        } else {
+            Some(state_link)
         },
         buttons: if link.is_empty() {
             Vec::new()
@@ -616,21 +628,34 @@ fn process_bridge_event(
     tray_log(&format!("bridge presence: {title} | {}", ev.status));
 }
 
-/// Normalize a reported NHentai page URL to the gallery URL
-/// (https://nhentai.net/g/<id>/) for the activity button link.
-fn gallery_url(raw: &str) -> String {
+/// Split a reported NHentai URL into (gallery URL, current-page URL):
+/// title links go to https://nhentai.net/g/<id>/, the "3/39" status
+/// link goes to https://nhentai.net/g/<id>/<page>/.
+fn nhentai_links(raw: &str) -> (String, String) {
     let raw = raw.trim();
     if let Some(idx) = raw.find("/g/") {
         let rest = &raw[idx + 3..];
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
-            return format!("https://nhentai.net/g/{digits}/");
+            let after = &rest[digits.len()..];
+            let page: String = after
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let gallery = format!("https://nhentai.net/g/{digits}/");
+            let page_url = if page.is_empty() {
+                gallery.clone()
+            } else {
+                format!("https://nhentai.net/g/{digits}/{page}/")
+            };
+            return (gallery, page_url);
         }
     }
     if raw.starts_with("http") {
-        raw.to_string()
+        (raw.to_string(), raw.to_string())
     } else {
-        String::new()
+        (String::new(), String::new())
     }
 }
 
@@ -1369,6 +1394,8 @@ impl App {
             large_text: display.clone(),
             buttons: Vec::new(),
             link_url: None,
+            state_link_url: None,
+            use_details_display: false,
             watch,
             start_secs: if elapsed_on { started_secs } else { 0 },
         }));
@@ -1456,6 +1483,8 @@ impl App {
             large_text: title.clone(),
             buttons: Vec::new(),
             link_url: None,
+            state_link_url: None,
+            use_details_display: false,
             watch: None,
             start_secs: if f.show_elapsed { started } else { 0 },
         }));
@@ -1587,7 +1616,7 @@ impl App {
     /// Resume NHentai broadcasting after a stop from the Managed list:
     /// re-publish the last stored bridge presence immediately.
     fn resume_bridge(&mut self) {
-        let (title, status, image, link, started) = {
+        let (title, status, image, link, page_link, started) = {
             let mut sh = self
                 .bridge_shared
                 .lock()
@@ -1598,6 +1627,7 @@ impl App {
                 sh.status.clone(),
                 sh.image.clone(),
                 sh.url.clone(),
+                sh.page_url.clone(),
                 sh.started_secs,
             )
         };
@@ -1636,9 +1666,9 @@ impl App {
         };
         let _ = self.discord_tx.send(DiscordCmd::Set(PresenceData {
             kind: discord::PresenceKind::Watching,
-            name: Some(title.clone()),
+            name: Some("NHentai".to_string()),
             details: if details_s.is_empty() {
-                None
+                Some(title.clone())
             } else {
                 Some(details_s)
             },
@@ -1650,10 +1680,16 @@ impl App {
             large_image,
             small_image: None,
             large_text: title.clone(),
+            use_details_display: true,
             link_url: if link.is_empty() {
                 None
             } else {
                 Some(link.clone())
+            },
+            state_link_url: if page_link.is_empty() {
+                None
+            } else {
+                Some(page_link)
             },
             buttons: if link.is_empty() {
                 Vec::new()

@@ -217,7 +217,7 @@
     return {
       title,
       status,
-      url: "https://nhentai.net/g/" + id + "/",
+      url: "https://nhentai.net/g/" + id + "/" + (page > 0 ? page + "/" : ""),
       image: pageImage(id),
     };
   }

@@ -134,7 +134,7 @@ fn default_bridge_details() -> String {
 }
 
 fn default_bridge_state() -> String {
-    "Reading · {status}".to_string()
+    "Reading NHentai · {status}".to_string()
 }
 
 fn default_true() -> bool {
@@ -342,7 +342,7 @@ mod tests {
         assert!(cfg.custom_status.is_none());
         assert!(cfg.bridge_enabled);
         assert_eq!(cfg.bridge_details_template, "");
-        assert_eq!(cfg.bridge_state_template, "Reading · {status}");
+        assert_eq!(cfg.bridge_state_template, "Reading NHentai · {status}");
         assert!(cfg.bridge_show_elapsed);
         assert_eq!(cfg.effective_client_id(), "1581292495793557616");
     }
