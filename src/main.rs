@@ -262,6 +262,63 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Find the main window by title (used for native cloak show/hide).
+fn find_main_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let wide: Vec<u16> = "Game RPC"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { FindWindowW(None, windows::core::PCWSTR(wide.as_ptr())).ok() }
+}
+
+/// Hide/show via DWM cloak instead of SW_HIDE: the window stays
+/// WS_VISIBLE so winit keeps delivering frames (foreground detection
+/// polling continues while tray-hidden), but DWM removes it from the
+/// screen, taskbar, and Alt-Tab. SW_HIDE suspends frames entirely.
+fn set_window_cloaked(hwnd: windows::Win32::Foundation::HWND, cloaked: bool) {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    let val = BOOL(if cloaked { 1 } else { 0 });
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &val as *const BOOL as *const std::ffi::c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+    // Cloaking alone leaves the taskbar button. While cloaked, also set
+    // WS_EX_TOOLWINDOW (drops the taskbar button; window stays visible
+    // to Win32 so frames/polling continue) and clear WS_EX_APPWINDOW;
+    // reverse both when shown again.
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let new_style = if cloaked {
+            (cur | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0
+        } else {
+            (cur & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0
+        };
+        if new_style != cur {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, new_style as i32);
+            let _ = SetWindowPos(
+                hwnd,
+                windows::Win32::Foundation::HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 fn tray_log(msg: &str) {
     use std::io::Write as _;
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -883,34 +940,28 @@ impl App {
                         tray_log("toggle_window called");
                         let v = !vis.load(Ordering::SeqCst);
                         vis.store(v, Ordering::SeqCst);
-                        // Native show/hide first: a hidden egui window may
-                        // never get a paint frame, so queued viewport
-                        // commands alone can deadlock (never applied).
-                        // ShowWindow from this tray-callback thread works
-                        // regardless; the egui command below keeps egui's
-                        // internal viewport state in sync.
-                        unsafe {
-                            use windows::Win32::UI::WindowsAndMessaging::{
-                                FindWindowW, ShowWindow, SW_HIDE, SW_RESTORE,
-                            };
-                            let wide: Vec<u16> = "Game RPC"
-                                .encode_utf16()
-                                .chain(std::iter::once(0))
-                                .collect();
-                            match FindWindowW(None, windows::core::PCWSTR(wide.as_ptr())) {
-                                Ok(hwnd) => {
-                                    if v {
+                        // Native cloak first (see set_window_cloaked): never
+                        // SW_HIDE / Visible(false) — that suspends egui
+                        // frames and stops detection polling in the tray.
+                        match find_main_window() {
+                            Some(hwnd) => {
+                                if v {
+                                    set_window_cloaked(hwnd, false);
+                                    unsafe {
+                                        use windows::Win32::UI::WindowsAndMessaging::{
+                                            ShowWindow, SW_RESTORE,
+                                        };
                                         let _ = ShowWindow(hwnd, SW_RESTORE);
-                                    } else {
-                                        let _ = ShowWindow(hwnd, SW_HIDE);
                                     }
-                                    tray_log(&format!("native ShowWindow v={v} ok"));
+                                } else {
+                                    set_window_cloaked(hwnd, true);
                                 }
-                                Err(e) => tray_log(&format!("FindWindow failed: {e:?}")),
+                                tray_log(&format!("native cloak v={v} ok"));
                             }
+                            None => tray_log("FindWindow failed: main window not found"),
                         }
-                        wake.send_viewport_cmd(ViewportCommand::Visible(v));
                         if v {
+                            wake.send_viewport_cmd(ViewportCommand::Visible(true));
                             // User explicitly clicked the tray icon: showing
                             // the window in front is expected here.
                             wake.send_viewport_cmd(ViewportCommand::Focus);
@@ -927,27 +978,16 @@ impl App {
                         // continue while the window is hidden to tray.
                         wake.request_repaint();
                     }
-                    // Native hide backstop, every loop pass (~30ms) while
+                    // Native cloak backstop, every loop pass (~30ms) while
                     // hidden: egui's first-frame sync force-shows a window
-                    // launched hidden (--tray), so re-hide promptly instead
-                    // of waiting for the next repaint. A native SW_HIDE
-                    // persists across later wake frames.
+                    // launched hidden (--tray), so re-cloak promptly instead
+                    // of waiting for the next repaint. Cloaking (unlike
+                    // SW_HIDE) keeps frames flowing so polling continues.
                     if !vis_shared.load(Ordering::SeqCst) {
-                        unsafe {
-                            use windows::Win32::UI::WindowsAndMessaging::{
-                                FindWindowW, ShowWindow, SW_HIDE,
-                            };
-                            let wide: Vec<u16> = "Game RPC"
-                                .encode_utf16()
-                                .chain(std::iter::once(0))
-                                .collect();
-                            if let Ok(hwnd) =
-                                FindWindowW(None, windows::core::PCWSTR(wide.as_ptr()))
-                            {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                if tick == 1 {
-                                    tray_log("native hide armed (hidden state)");
-                                }
+                        if let Some(hwnd) = find_main_window() {
+                            set_window_cloaked(hwnd, true);
+                            if tick == 1 {
+                                tray_log("native cloak armed (hidden state)");
                             }
                         }
                     }
@@ -1128,8 +1168,13 @@ impl App {
     fn set_window_visible(&mut self, ctx: &Context, visible: bool) {
         tray_log(&format!("set_window_visible({visible})"));
         self.window_visible_shared.store(visible, Ordering::SeqCst);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+        // Cloak, don't SW_HIDE / Visible(false): hidden windows stop
+        // receiving frames, which halts foreground detection polling.
+        if let Some(hwnd) = find_main_window() {
+            set_window_cloaked(hwnd, !visible);
+        }
         if visible {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
     }
@@ -2245,12 +2290,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // Keep the window hidden while the shared visibility state is
-        // false (initial --tray launch or hidden to tray): without
-        // this egui re-shows the window on frame syncs/repaints.
-        if !self.window_visible_shared.load(Ordering::SeqCst) {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
+        // NOTE: deliberately no Visible(false) here. Hiding is done by
+        // cloaking the window from the tray thread (set_window_cloaked);
+        // Visible(false)/SW_HIDE would suspend frames and stop the
+        // foreground detection polling below while tray-hidden.
         // Tray actions routed through the UI loop (Pause only; Show/Hide
         // and Quit are handled directly by the tray thread).
         while let Ok(TrayAction::TogglePause) = self.tray_rx.try_recv() {
